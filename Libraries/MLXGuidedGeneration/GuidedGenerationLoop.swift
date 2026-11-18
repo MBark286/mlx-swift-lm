@@ -22,6 +22,9 @@ public enum GuidedGenerationLoop {
 
     private static let logger = MLXLogger(label: "GuidedGenerationLoop")
 
+    /// Most digits the closing zones let through, in all, when the model picks them.
+    static let maxZoneDigits = 20
+
     /// Result of a single generation step.
     enum StepResult {
         /// A sampled token (normal generation).
@@ -49,7 +52,9 @@ public enum GuidedGenerationLoop {
     ///   - hardReserve: Number of tokens before maxTokens at which a *hard*
     ///     closing zone activates: closing tokens are forced and all others
     ///     suppressed (plus an EOS penalty), more aggressively than
-    ///     `completionReserve`'s soft nudge. Defaults to 0, which disables it.
+    ///     `completionReserve`'s soft nudge. In its first half a digit the
+    ///     model picks still passes; the last half, rounded up, stays strict.
+    ///     Defaults to 0, which disables it.
     ///   - vocabSize: Number of tokens in the grammar's vocabulary. May differ
     ///     from the model's logit dimension (e.g. added special tokens beyond
     ///     the embedding size). Used to correctly interpret the grammar bitmask.
@@ -166,6 +171,15 @@ public enum GuidedGenerationLoop {
         var consumerStopped = false
         var whitespaceTracker = WhitespaceRunTracker(whitespaceTokenIDs: whitespaceTokenIDs)
 
+        // Single-digit tokens, for the digit rule of the closing zones.
+        let digitTokenIDs: Set<Int> =
+            closingBias == nil
+            ? []
+            : Set((0 ... 9).compactMap { context.tokenizer.convertTokenToId(String($0)) })
+        var zoneDigits = 0
+        // The last half of the last zone (hard, or soft without one) gets no digit rule.
+        let strictTail = ((hardReserve > 0 ? hardReserve : completionReserve) + 1) / 2
+
         // Pre-compute bias arrays used in the zone policy.
         //
         // eosPenalty: -10000 at each EOS/stop position. Used in the normal
@@ -255,11 +269,16 @@ public enum GuidedGenerationLoop {
             //
             //   Hard zone (hardReserve tokens left):
             //     Penalize all non-closing tokens (-10000) AND EOS (-10000).
-            //     Forces the model to select closing tokens (}, ], ", digits)
+            //     Forces the model to select closing tokens (}, ], ")
             //     that build up JSON structure. The grammar reaches a natural
             //     stop state when JSON is complete. EOS is penalized because
             //     the grammar may allow it at intermediate valid states before
             //     all required fields are present.
+            //
+            //   A digit the model picks itself passes without the bias, up to
+            //   maxZoneDigits in all, so a number in progress ends. The last half
+            //   of the hard zone, or of the soft zone if there is no hard zone,
+            //   stays strict.
             //
             // Only applied when the grammar's mask carries exclusions
             // (`needsApply == true`). When false, the grammar is in an
@@ -267,6 +286,8 @@ public enum GuidedGenerationLoop {
             // bias without a grammar mask can cause EOS selection before
             // the grammar has accepted the output.
             var activeBias: MLXArray? = nil
+            var naturalBias: MLXArray? = nil
+            var digitRuleActive = false
             if mask.needsApply {
                 if let bias = closingBias {
                     if hardReserve > 0 && tokenCount >= maxTokens - hardReserve {
@@ -276,24 +297,41 @@ public enum GuidedGenerationLoop {
                             hardBias = hardBias + eosPenalty
                         }
                         activeBias = hardBias
+                        digitRuleActive = maxTokens - tokenCount > strictTail
                     } else if tokenCount >= maxTokens - completionReserve {
                         // Soft zone: nudge toward closing tokens, no EOS penalty.
                         activeBias = bias
+                        digitRuleActive = maxTokens - tokenCount > strictTail
                     }
                     // Normal zone: no bias. Grammar mask + natural EOS handle
                     // termination. Intentionally leaves `activeBias == nil`.
                 }
                 if let wsBias = whitespaceBias, whitespaceTracker.isActive {
                     activeBias = activeBias.map { $0 + wsBias } ?? wsBias
+                    naturalBias = wsBias
                 }
             }
-            let token = applyMaskAndSample(
-                logits: logits,
-                maskArray: maskArray,
-                closingBias: activeBias,
-                logitProcessor: processor,
-                logitSampler: logitSampler
-            )
+            var token: UInt32
+            if digitRuleActive && zoneDigits < maxZoneDigits && !digitTokenIDs.isEmpty {
+                token = applyMaskAndSample(
+                    logits: logits, maskArray: maskArray, closingBias: naturalBias,
+                    logitProcessor: processor, logitSampler: logitSampler)
+                if digitTokenIDs.contains(Int(token)) {
+                    zoneDigits += 1
+                } else {
+                    token = applyMaskAndSample(
+                        logits: logits, maskArray: maskArray, closingBias: activeBias,
+                        logitProcessor: processor, logitSampler: logitSampler)
+                }
+            } else {
+                token = applyMaskAndSample(
+                    logits: logits,
+                    maskArray: maskArray,
+                    closingBias: activeBias,
+                    logitProcessor: processor,
+                    logitSampler: logitSampler
+                )
+            }
             let tokenId = Int(token)
 
             // A caller's sampler must not pick a token the grammar excludes.
