@@ -147,6 +147,42 @@ public final class GrammarTokenizer: @unchecked Sendable {
     deinit {
         xg_tokenizer_info_free(pointer)
     }
+
+    /// The bytes of `id` as the matcher consumes them, or nil for an id
+    /// outside the vocabulary.
+    func decodedBytes(of id: Int32) -> [UInt8]? {
+        var bytes: UnsafePointer<CChar>?
+        var length = 0
+        guard xg_tokenizer_info_decoded_token(pointer, id, &bytes, &length) == XG_OK else {
+            return nil
+        }
+        guard let bytes, length > 0 else { return [] }
+        return bytes.withMemoryRebound(to: UInt8.self, capacity: length) {
+            Array(UnsafeBufferPointer(start: $0, count: length))
+        }
+    }
+
+    /// Greedy longest-match tokenization of `bytes` over the grammar's
+    /// vocabulary, skipping `excluding`; nil when some position has no token.
+    func encode(_ bytes: [UInt8], excluding: [Int32], maxTokenBytes: Int = 16) -> [Int32]? {
+        guard !bytes.isEmpty else { return [] }
+        var ids = [Int32](repeating: 0, count: bytes.count)
+        var count = 0
+        let status = bytes.withUnsafeBufferPointer { raw in
+            raw.withMemoryRebound(to: CChar.self) { input in
+                excluding.withUnsafeBufferPointer { skipped in
+                    ids.withUnsafeMutableBufferPointer { output in
+                        xg_tokenizer_info_encode_bytes(
+                            pointer, input.baseAddress, input.count, maxTokenBytes,
+                            skipped.baseAddress, skipped.count,
+                            output.baseAddress, output.count, &count)
+                    }
+                }
+            }
+        }
+        guard status == XG_OK else { return nil }
+        return Array(ids.prefix(count))
+    }
 }
 
 // MARK: - MaskResult
@@ -604,6 +640,56 @@ public final class GrammarConstraint: @unchecked Sendable {
                 Self.captureShimError(status: status, fallback: "xg_matcher_rollback n=1"))
         }
         return true
+    }
+
+    /// The xgrammar tokenizer this constraint was compiled with.
+    var grammarTokenizer: GrammarTokenizer { tokenizer }
+
+    /// Advances the matcher by raw bytes, as one rollback step. Empty bytes do nothing.
+    func acceptBytes(_ bytes: [UInt8]) throws {
+        guard !bytes.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let status = acceptStringLocked(bytes)
+        guard status == XG_OK else {
+            throw GrammarError.commitFailed(
+                Self.captureShimError(status: status, fallback: "xg_matcher_accept_string"))
+        }
+    }
+
+    /// Whether the grammar can end right after `bytes`. The matcher is left
+    /// as it was; on a terminated matcher this is false.
+    ///
+    /// Like `canStop()`, this accepts and rolls back, so on a grammar with
+    /// `max_tokens` rules it drops the budget decision of the last mask.
+    func completes(with bytes: [UInt8]) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if isMatcherTerminatedLocked() {
+            return false
+        }
+        if bytes.isEmpty {
+            return try canStopLocked()
+        }
+        // A rejected string leaves the state and the history as they were.
+        guard acceptStringLocked(bytes) == XG_OK else {
+            return false
+        }
+        let canStop = try canStopLocked()
+        let status = xg_matcher_rollback(matcher, 1)
+        guard status == XG_OK else {
+            throw GrammarError.rollbackFailed(
+                Self.captureShimError(status: status, fallback: "xg_matcher_rollback n=1"))
+        }
+        return canStop
+    }
+
+    private func acceptStringLocked(_ bytes: [UInt8]) -> XGStatus {
+        bytes.withUnsafeBufferPointer { raw in
+            raw.withMemoryRebound(to: CChar.self) {
+                xg_matcher_accept_string(matcher, $0.baseAddress, $0.count)
+            }
+        }
     }
 
     private func computeRawMaskLocked() throws -> MaskResult {

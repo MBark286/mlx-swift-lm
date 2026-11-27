@@ -3,10 +3,10 @@
  *
  * The Swift bridge imports this header (and nothing from the vendored
  * C++ sources) through the module.modulemap alongside. It covers:
- *   - TokenizerInfo construction / lookup
+ *   - TokenizerInfo construction / lookup, decoded_token, encode_bytes
  *   - GrammarCompiler + JSON schema compilation
- *   - GrammarMatcher: fill_next_token_bitmask, accept_token, is_terminated,
- *     fork, find_jump_forward_string
+ *   - GrammarMatcher: fill_next_token_bitmask, accept_token, accept_string,
+ *     rollback, is_terminated, fork, find_jump_forward_string
  *   - discriminated error statuses + xg_last_error_message
  */
 
@@ -106,6 +106,38 @@ XGStatus xg_tokenizer_info_new(
  * a NULL pointer.
  */
 void xg_tokenizer_info_free(XGTokenizerInfo *info);
+
+/*
+ * The bytes of one token exactly as the matcher consumes them. The
+ * pointer stays valid while `info` lives. XG_ERR_INVALID_ARG if the id
+ * is outside the vocabulary passed to xg_tokenizer_info_new.
+ */
+XGStatus xg_tokenizer_info_decoded_token(
+    XGTokenizerInfo *info,
+    int32_t token_id,
+    const char **out_ptr,
+    size_t *out_length
+);
+
+/*
+ * Greedy longest match of `bytes` over the sorted decoded vocabulary.
+ * Tokens longer than `max_token_bytes` and ids in `excluded` are
+ * skipped; among tokens with the same bytes the smallest id wins. Stop
+ * tokens and tokens with empty text are never produced. `length == 0`
+ * gives XG_OK and `*out_count == 0`. XG_ERR_INVALID_ARG if a position
+ * matches no token or the result does not fit in `capacity`.
+ */
+XGStatus xg_tokenizer_info_encode_bytes(
+    XGTokenizerInfo *info,
+    const char *bytes,
+    size_t length,
+    size_t max_token_bytes,
+    const int32_t *excluded,
+    size_t excluded_count,
+    int32_t *out_ids,
+    size_t capacity,
+    size_t *out_count
+);
 
 /*
  * Opaque handle wrapping `xgrammar::Grammar`. Construct via
@@ -334,26 +366,39 @@ XGStatus xg_matcher_fill_next_token_bitmask(
  * Returns:
  *   XG_OK              -- token accepted; matcher state advanced.
  *   XG_ERR_INVALID_ARG -- token rejected by the grammar (bit for
- *                         `token_id` was clear in the last bitmask).
+ *                         `token_id` was clear in the last bitmask),
+ *                         or the matcher already terminated.
  *                         Matcher state is unchanged.
  *   XG_ERR_INTERNAL    -- matcher is NULL, or xgrammar threw an
- *                         unexpected exception (e.g. matcher already
- *                         terminated). `xg_last_error_message`
+ *                         unexpected exception. `xg_last_error_message`
  *                         returns the `what()` text.
  */
 XGStatus xg_matcher_accept_token(XGMatcher *matcher, int32_t token_id);
+
+/*
+ * Advance the matcher by raw bytes, which need not be valid UTF-8. The
+ * whole string is one rollback step. `length` must be > 0.
+ *
+ * Returns:
+ *   XG_OK              -- bytes accepted.
+ *   XG_ERR_INVALID_ARG -- bytes rejected, or the matcher already
+ *                         terminated. Matcher state and rollback
+ *                         history are unchanged.
+ *   XG_ERR_INTERNAL    -- a NULL argument, `length == 0`, or xgrammar
+ *                         threw.
+ */
+XGStatus xg_matcher_accept_string(XGMatcher *matcher, const char *bytes, size_t length);
 
 /*
  * Roll back the most recently accepted `num_tokens` tokens, restoring
  * the matcher to the state it held before those commits. Accepts a
  * zero argument as a no-op.
  *
- * Mirrors `xgrammar::GrammarMatcher::Rollback(num_tokens)`. xgrammar
- * tracks a bounded rollback history sized by the `max_rollback_tokens`
- * construction argument (currently inherited as unlimited at
- * compile_grammar time); rolling back more than the history supports
- * throws an xgrammar internal error which surfaces here as
- * XG_ERR_INTERNAL with `xg_last_error_message()` populated.
+ * Mirrors `xgrammar::GrammarMatcher::Rollback(num_tokens)`. The history
+ * keeps every accepted step until the matcher is reset; rolling back
+ * more steps than were accepted throws an xgrammar internal error which
+ * surfaces here as XG_ERR_INTERNAL with `xg_last_error_message()`
+ * populated.
  *
  * Return codes:
  *   XG_OK              -- matcher state rewound `num_tokens` steps.

@@ -23,11 +23,13 @@
 #include <xgrammar/matcher.h>
 #include <xgrammar/tokenizer_info.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -488,6 +490,88 @@ XGStatus xg_matcher_find_jump_forward_string(
         g_jump_forward_buffer = matcher->inner.FindJumpForwardString();
         *out_ptr = g_jump_forward_buffer.data();
         *out_length = g_jump_forward_buffer.size();
+        return XG_OK;
+    });
+}
+
+XGStatus xg_matcher_accept_string(XGMatcher *matcher, const char *bytes, size_t length) {
+    if (matcher == nullptr) return XG_ERR_INTERNAL;
+    if (bytes == nullptr || length == 0) return XG_ERR_INTERNAL;
+
+    return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
+        // On a terminated matcher xgrammar logs a warning and rejects.
+        if (matcher->inner.IsTerminated()) return XG_ERR_INVALID_ARG;
+        return StatusFromAcceptance(matcher->inner.AcceptString(std::string(bytes, length)));
+    });
+}
+
+XGStatus xg_tokenizer_info_decoded_token(
+    XGTokenizerInfo *info,
+    int32_t token_id,
+    const char **out_ptr,
+    size_t *out_length
+) {
+    if (info == nullptr) return XG_ERR_INTERNAL;
+    if (out_ptr == nullptr || out_length == nullptr) return XG_ERR_INTERNAL;
+
+    return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
+        const auto &decoded = info->inner.GetDecodedVocab();
+        if (token_id < 0 || static_cast<size_t>(token_id) >= decoded.size()) {
+            return XG_ERR_INVALID_ARG;
+        }
+        const std::string &token = decoded[static_cast<size_t>(token_id)];
+        *out_ptr = token.data();
+        *out_length = token.size();
+        return XG_OK;
+    });
+}
+
+XGStatus xg_tokenizer_info_encode_bytes(
+    XGTokenizerInfo *info,
+    const char *bytes,
+    size_t length,
+    size_t max_token_bytes,
+    const int32_t *excluded,
+    size_t excluded_count,
+    int32_t *out_ids,
+    size_t capacity,
+    size_t *out_count
+) {
+    if (info == nullptr || out_count == nullptr) return XG_ERR_INTERNAL;
+    if (bytes == nullptr && length != 0) return XG_ERR_INTERNAL;
+    if (excluded == nullptr && excluded_count != 0) return XG_ERR_INTERNAL;
+    if (out_ids == nullptr && capacity != 0) return XG_ERR_INTERNAL;
+    *out_count = 0;
+
+    return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
+        // Stop tokens and empty-text special tokens are not in this vocabulary.
+        const auto &sorted = info->inner.GetSortedDecodedVocab();
+        const std::vector<int32_t> skipped(excluded, excluded + excluded_count);
+        auto before = [](const std::pair<int32_t, std::string> &entry, std::string_view key) {
+            return std::string_view(entry.second) < key;
+        };
+
+        size_t count = 0;
+        size_t position = 0;
+        while (position < length) {
+            int32_t best = -1;
+            size_t span = std::min(max_token_bytes, length - position);
+            for (; span > 0; --span) {
+                std::string_view piece(bytes + position, span);
+                auto it = std::lower_bound(sorted.begin(), sorted.end(), piece, before);
+                // Equal pieces keep no order after std::sort; take the smallest id.
+                for (; it != sorted.end() && it->second == piece; ++it) {
+                    bool skip = std::find(skipped.begin(), skipped.end(), it->first) != skipped.end();
+                    if (!skip && (best < 0 || it->first < best)) best = it->first;
+                }
+                if (best >= 0) break;
+            }
+            if (best < 0 || count == capacity) return XG_ERR_INVALID_ARG;
+            out_ids[count] = best;
+            ++count;
+            position += span;
+        }
+        *out_count = count;
         return XG_OK;
     });
 }
