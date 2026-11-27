@@ -692,6 +692,63 @@ public final class GrammarConstraint: @unchecked Sendable {
         }
     }
 
+    /// Runs `CompletionProposer.walk` under one lock; the matcher is left as it
+    /// was. Nil on a terminated matcher or when the walk finds nothing.
+    func proposeCompletion(
+        tracker: JSONLexicalTracker, maxBytes: Int, maxProbes: Int
+    ) throws -> [UInt8]? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isMatcherTerminatedLocked() {
+            return nil
+        }
+        return try CompletionProposer.walk(
+            probe: LockedProbe(constraint: self), tracker: tracker, maxBytes: maxBytes,
+            maxProbes: maxProbes)
+    }
+
+    /// The bytes the grammar forces next; the state does not change.
+    func forcedBytes() -> [UInt8] {
+        lock.lock()
+        defer { lock.unlock() }
+        return isMatcherTerminatedLocked() ? [] : jumpForwardLocked()
+    }
+
+    private func jumpForwardLocked() -> [UInt8] {
+        var bytes: UnsafePointer<CChar>?
+        var length = 0
+        guard xg_matcher_find_jump_forward_string(matcher, &bytes, &length) == XG_OK,
+            let bytes, length > 0
+        else { return [] }
+        return bytes.withMemoryRebound(to: UInt8.self, capacity: length) {
+            Array(UnsafeBufferPointer(start: $0, count: length))
+        }
+    }
+
+    /// The walk's view of the matcher. The lock is not reentrant, so it calls
+    /// the `Locked` helpers and never the public methods.
+    private struct LockedProbe: CompletionProbe {
+        let constraint: GrammarConstraint
+
+        func canTerminate() throws -> Bool { try constraint.canStopLocked() }
+
+        func jumpForward() -> [UInt8] { constraint.jumpForwardLocked() }
+
+        func accept(_ bytes: [UInt8]) -> Bool {
+            !bytes.isEmpty && constraint.acceptStringLocked(bytes) == XG_OK
+        }
+
+        func rollback(_ steps: Int) throws {
+            guard steps > 0 else { return }
+            let status = xg_matcher_rollback(constraint.matcher, Int32(steps))
+            guard status == XG_OK else {
+                throw GrammarError.rollbackFailed(
+                    GrammarConstraint.captureShimError(
+                        status: status, fallback: "xg_matcher_rollback n=\(steps)"))
+            }
+        }
+    }
+
     private func computeRawMaskLocked() throws -> MaskResult {
         var mask = [Int32](repeating: 0, count: bitmaskWords)
         var needsApplyFlag: Int32 = 0
