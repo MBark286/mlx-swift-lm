@@ -298,7 +298,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// and reasoning (chain-of-thought) routing.
     ///
     /// Capabilities are declared explicitly by the caller at
-    /// ``init(configuration:capabilities:configurationResolver:prefillStepSize:weightsLocation:progress:load:)``
+    /// ``init(configuration:capabilities:configurationResolver:prefillStepSize:budgetGuard:weightsLocation:progress:load:)``
     /// and stored verbatim. The caller includes
     /// `.guidedGeneration`/`.toolCalling`/`.reasoning` as appropriate; the
     /// adapter does not consult `ReasoningHeuristics` (which remains a
@@ -318,6 +318,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
 
     /// Prompt prefill step size; `nil` uses the default step size.
     public let prefillStepSize: Int?
+
+    /// Whether guided generation uses the budget guard of
+    /// `GuidedGenerationLoop.generate`, which always ends a schema response as
+    /// complete JSON within the token limit. When false, the closing zones run.
+    public let budgetGuard: Bool
 
     /// Configuration the framework uses to create and cache executors.
     public var executorConfiguration: Executor.Configuration {
@@ -364,6 +369,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         self.capabilities = LanguageModelCapabilities(capabilities)
         self.configurationResolver = configurationResolver
         self.prefillStepSize = prefillStepSize
+        self.budgetGuard = true
         self.weightsLocation = weightsLocation
         self.load = { configuration, progress in
             try await load(configuration, progress.download ?? { _ in })
@@ -377,12 +383,16 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// Use this initializer when the loader forwards `LoadProgressHandlers` to
     /// `loadModelContainer`. The deprecated `load:` initializer remains available
     /// for source compatibility with download-only loaders.
+    ///
+    /// `budgetGuard` turns on the budget guard for schema responses; see
+    /// ``budgetGuard``. The deprecated initializer always turns it on.
     public init(
         configuration: ModelConfiguration,
         capabilities: [LanguageModelCapabilities.Capability] = [.guidedGeneration],
         configurationResolver: any ModelConfigurationResolver =
             DefaultConfigurationResolver(),
         prefillStepSize: Int? = nil,
+        budgetGuard: Bool = true,
         weightsLocation: @Sendable @escaping (String) -> URL,
         progress: LoadProgressHandlers = .init(),
         load: @escaping ProgressContainerLoader
@@ -391,6 +401,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         self.capabilities = LanguageModelCapabilities(capabilities)
         self.configurationResolver = configurationResolver
         self.prefillStepSize = prefillStepSize
+        self.budgetGuard = budgetGuard
         self.weightsLocation = weightsLocation
         self.load = load
         self.progress = progress
@@ -807,6 +818,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let declaresReasoning = model.capabilities.contains(.reasoning)
             let configurationResolver = model.configurationResolver
             let prefillStepSize = model.prefillStepSize
+            let budgetGuard = model.budgetGuard
             let labeledAttachments = TranscriptConverter.labeledAttachments(in: request.transcript)
 
             do {
@@ -1077,6 +1089,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     requestedTemperature: request.generationOptions.temperature,
                                     samplingConfiguration: requestedSamplingConfiguration,
                                     prefillStepSize: prefillStepSize,
+                                    budgetGuard: budgetGuard,
                                     entryID: entryID,
                                     context: context,
                                     channel: channel)
@@ -1280,6 +1293,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             requestedTemperature: request.generationOptions.temperature,
                             samplingConfiguration: requestedSamplingConfiguration,
                             prefillStepSize: prefillStepSize,
+                            budgetGuard: budgetGuard,
                             entryID: entryID,
                             context: context,
                             channel: channel)
@@ -1527,6 +1541,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
             prefillStepSize: Int?,
+            budgetGuard: Bool,
             entryID: String,
             context: ModelContext,
             channel: LanguageModelExecutorGenerationChannel
@@ -1568,30 +1583,56 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 }
             }()
 
+            let emitText = { (text: String) -> Bool in
+                textContinuation.yield(text)
+                GuidedGenerationDiagnosticSink.current?.recordEmit()
+                return !Task.isCancelled
+            }
             var incomplete = false
             var generatedTokenCount: Int?
-            do {
-                generatedTokenCount = try GuidedGenerationLoop.run(
+            var budgetResult: GuidedGenerationResult?
+            if budgetGuard {
+                let result = try GuidedGenerationLoop.generate(
                     input: input,
                     context: context,
                     constraint: constraint,
                     maxTokens: maxTokens,
                     vocabSize: Int(grammarTokenizer.vocabSize),
-                    completionReserve: completionReserve,
-                    hardReserve: hardReserve,
-                    closingBias: bias.closing,
+                    budgetGuard: true,
+                    legacyZones: GuidedLegacyZones(
+                        completionReserve: completionReserve,
+                        hardReserve: hardReserve,
+                        closingBias: bias.closing),
                     whitespaceBias: bias.whitespace,
                     whitespaceTokenIDs: bias.whitespaceTokenIDs,
                     logitProcessor: params.processor(),
                     logitSampler: params.sampler(),
-                    prefill: .init(stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize)
-                ) { text in
-                    textContinuation.yield(text)
-                    GuidedGenerationDiagnosticSink.current?.recordEmit()
-                    return !Task.isCancelled
+                    prefill: .init(stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize),
+                    emit: emitText)
+                budgetResult = result
+                incomplete = !result.isComplete
+                generatedTokenCount = result.isComplete ? result.tokenCount : nil
+            } else {
+                do {
+                    generatedTokenCount = try GuidedGenerationLoop.run(
+                        input: input,
+                        context: context,
+                        constraint: constraint,
+                        maxTokens: maxTokens,
+                        vocabSize: Int(grammarTokenizer.vocabSize),
+                        completionReserve: completionReserve,
+                        hardReserve: hardReserve,
+                        closingBias: bias.closing,
+                        whitespaceBias: bias.whitespace,
+                        whitespaceTokenIDs: bias.whitespaceTokenIDs,
+                        logitProcessor: params.processor(),
+                        logitSampler: params.sampler(),
+                        prefill: .init(
+                            stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize),
+                        emit: emitText)
+                } catch GuidedGenerationError.incompleteOutput {
+                    incomplete = true
                 }
-            } catch GuidedGenerationError.incompleteOutput {
-                incomplete = true
             }
 
             let cancellationError: Error?
@@ -1618,10 +1659,41 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     entryID: entryID,
                     into: channel)
             }
+            if let budgetResult {
+                await Self.emitMetadata(
+                    Self.budgetMetadata(for: budgetResult), entryID: entryID, into: channel)
+            }
             if incomplete {
                 await Self.emitMetadata(
                     ["incompleteOutput": true], entryID: entryID, into: channel)
             }
+        }
+
+        /// The response metadata that describes the budget guard: whether it
+        /// ran and, when it closed the output, what it cut.
+        static func budgetMetadata(for result: GuidedGenerationResult)
+            -> [String: any ConvertibleToGeneratedContent & Sendable]
+        {
+            var metadata: [String: any ConvertibleToGeneratedContent & Sendable] = [
+                "budgetGuard": result.guardStatus == .active
+            ]
+            if result.guardStatus != .active {
+                metadata["budgetGuardUnavailable"] = result.guardStatus.rawValue
+            }
+            if let closure = result.closure {
+                // A JSON array of pointers, with "/" left as it is.
+                let synthesized =
+                    (try? JSONSerialization.data(
+                        withJSONObject: closure.synthesizedPaths,
+                        options: [.withoutEscapingSlashes]))
+                    .map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+                metadata["budgetClosure"] = closure.cut.rawValue
+                metadata["budgetClosurePath"] = closure.path
+                metadata["budgetClosureSynthesized"] = synthesized
+                metadata["budgetClosureDiscarded"] = closure.discardedTokenCount
+                metadata["budgetClosureReason"] = closure.reason.rawValue
+            }
+            return metadata
         }
 
         /// Unconstrained text generation. Used on the no-tools/no-schema

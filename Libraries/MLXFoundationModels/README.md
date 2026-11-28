@@ -88,6 +88,28 @@ Consider `includeSchemaInPrompt: false` when:
 - Your instructions or prompt already describe the response.
 - You want to control the wording or placement within the transcript, such as in cases where multiple different schemas are used within a single session.
 
+## Budget guard
+
+Guided generation stops at the response's token limit (`maximumResponseTokens`).
+With `budgetGuard: true`, the default, the adapter uses `GuidedGenerationLoop.generate`, which ends every schema response as complete JSON within that limit: near the limit it closes the JSON from the last clean place instead of cutting it.
+To keep the closing zones of earlier versions, pass `budgetGuard: false` to the initializer.
+
+The response metadata says what happened:
+
+| Key | Type | When |
+|---|---|---|
+| `budgetGuard` | Bool | On every schema response while the flag is on: `true` when the guard ran. |
+| `budgetGuardUnavailable` | String | When `budgetGuard` is `false`: why the guard did not run (`noCompletion`, `budgetBelowMinimum`, `stopTokenUnregistered`). |
+| `budgetClosure` | String | When the guard closed the output: what it cut, `string`, `value`, `structure` or `none`. Treat any other value as unknown. |
+| `budgetClosurePath` | String | With `budgetClosure`: the RFC 6901 pointer where the cut was decided; `""` is the root. |
+| `budgetClosureSynthesized` | String | With `budgetClosure`: a JSON array of the pointers of the values the guard wrote in full, such as `["/citedPassages"]`. |
+| `budgetClosureDiscarded` | Int | With `budgetClosure`: the tokens the guard dropped. |
+| `budgetClosureReason` | String | With `budgetClosure`: `budget`, or `invalidSample` when the sampler picked a token the grammar does not allow. |
+| `incompleteOutput` | Bool | Only when the guard did not run and the output stopped at the limit. Never with `budgetClosure`. |
+
+A value the guard writes is the shortest it finds, so a boolean it writes is `false`: check `budgetClosureSynthesized` before you trust one.
+Tool calls do not use the guard.
+
 ## Availability
 
 `MLXLanguageModel` exposes an `availability` property — `.available`, `.downloading`, `.unavailable(...)` — for gating on model and download state.
