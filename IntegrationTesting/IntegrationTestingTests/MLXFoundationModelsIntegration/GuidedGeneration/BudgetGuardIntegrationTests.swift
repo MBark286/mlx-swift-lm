@@ -1,0 +1,104 @@
+// Copyright © 2026 Apple Inc.
+
+#if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
+
+import Testing
+import Foundation
+import MLXLMCommon
+import FoundationModels
+@testable import MLXFoundationModels
+@testable import MLXGuidedGeneration
+
+/// The budget guard through the adapter, with a real model.
+extension ModelLoadingSuite {
+    @Suite(.serialized, .timeLimit(.minutes(10))) struct BudgetGuardIntegrationTests {}
+}
+
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+@Generable
+private struct Essay {
+    var title: String
+    var summary: String
+    var conclusion: String
+}
+
+extension ModelLoadingSuite.BudgetGuardIntegrationTests {
+
+    static let essayPrompt =
+        "Write a very detailed and thorough essay about travel and exploration. Be extremely verbose and comprehensive."
+
+    /// The budget keys arrive after all the response text.
+    @Test("Adapter emits budget keys after the text")
+    func adapterEmitsBudgetKeysAfterText() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let model = MLXLanguageModel(
+            configuration: ModelConfiguration(id: TestFixtures.defaultModelID),
+            capabilities: [.guidedGeneration, .toolCalling],
+            budgetGuard: true,
+            weightsLocation: testWeightsLocation(modelID:),
+            load: testLoad())
+        let executor = try makeMLXExecutor(for: model)
+        let transcript = Transcript(entries: [
+            .prompt(
+                Transcript.Prompt(
+                    segments: [.text(Transcript.TextSegment(content: Self.essayPrompt))],
+                    responseFormat: nil))
+        ])
+        let request = makeExecutorRequest(
+            transcript: transcript,
+            schema: Essay.generationSchema,
+            generationOptions: GenerationOptions(maximumResponseTokens: 64)
+        )
+
+        // Keep the stream alive: its deinit cancels the response.
+        let stream = try await executeResponse(executor, request: request, model: model)
+        var events: [MLXLanguageModel.Executor.GenerationEvent] = []
+        for try await event in stream {
+            events.append(event)
+        }
+
+        var text = ""
+        var lastTextIndex: Int?
+        var budgetIndex: Int?
+        var budgetKeys: [String: any ConvertibleToGeneratedContent & Sendable] = [:]
+        var incomplete = false
+        for (index, event) in events.enumerated() {
+            switch event {
+            case .appendText(let chunk, _, .response):
+                text += chunk
+                lastTextIndex = index
+            case .updateMetadata(let metadata, _):
+                if metadata["budgetGuard"] != nil {
+                    budgetIndex = index
+                    budgetKeys = metadata
+                }
+                if metadata["incompleteOutput"] != nil { incomplete = true }
+            default:
+                break
+            }
+        }
+        print("[adapterEmitsBudgetKeysAfterText] Output: \(text.prefix(400)), keys \(budgetKeys)")
+
+        let lastText = try #require(lastTextIndex, "The response should have text")
+        let budget = try #require(budgetIndex, "The response should have the budget keys")
+        #expect(budget > lastText, "The budget keys must follow all text deltas")
+        #expect(budgetKeys["budgetGuard"] as? Bool == true)
+        #expect(budgetKeys["budgetClosure"] is String)
+        #expect(budgetKeys["budgetClosurePath"] is String)
+        #expect(budgetKeys["budgetClosureSynthesized"] is String)
+        #expect(budgetKeys["budgetClosureDiscarded"] is Int)
+        #expect(budgetKeys["budgetClosureReason"] as? String == "budget")
+        #expect(!incomplete)
+        #expect(try JSONSerialization.jsonObject(with: Data(text.utf8)) is [String: Any])
+    }
+
+    // MARK: - GPU Memory Cleanup
+
+    @Test("Cleanup: release GPU resources after budget guard tests")
+    func releaseGPUResources() async {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        await releaseAllGPUMemory()
+    }
+}
+
+#endif
