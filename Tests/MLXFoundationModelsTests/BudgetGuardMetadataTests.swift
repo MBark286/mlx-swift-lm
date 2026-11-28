@@ -1,0 +1,117 @@
+// Copyright © 2026 Apple Inc.
+
+#if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
+
+import Foundation
+import FoundationModels
+import Testing
+
+@testable import MLXFoundationModels
+@testable import MLXGuidedGeneration
+import MLXLMCommon
+
+@Suite("Budget guard metadata")
+struct BudgetGuardMetadataTests {
+
+    struct LoadFailure: Error {}
+
+    static func result(
+        status: GuidedGenerationResult.GuardStatus = .active, isComplete: Bool = true,
+        closure: GuidedBudgetClosure? = nil
+    ) -> GuidedGenerationResult {
+        GuidedGenerationResult(
+            tokenCount: 64, isComplete: isComplete, stoppedByConsumer: false,
+            guardStatus: status, minimumTokens: 21, closure: closure)
+    }
+
+    static func closure(path: String = "/text", synthesized: [String]) -> GuidedBudgetClosure {
+        GuidedBudgetClosure(
+            cut: .string, reason: .budget, path: path, synthesizedPaths: synthesized,
+            forcedTokenCount: 21, discardedTokenCount: 1)
+    }
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    static func metadata(_ result: GuidedGenerationResult) -> [String: Any] {
+        MLXLanguageModel.Executor.budgetMetadata(for: result).mapValues { $0 as Any }
+    }
+
+    /// The model ended the output: only `budgetGuard`.
+    @Test func naturalEndHasOnlyTheFlag() {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let metadata = Self.metadata(Self.result())
+        #expect(Array(metadata.keys) == ["budgetGuard"])
+        #expect(metadata["budgetGuard"] as? Bool == true)
+    }
+
+    /// A cut string has every closure key.
+    @Test func closureHasEveryKey() {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let metadata = Self.metadata(
+            Self.result(closure: Self.closure(synthesized: ["/citedPassages"])))
+        #expect(metadata["budgetGuard"] as? Bool == true)
+        #expect(metadata["budgetGuardUnavailable"] == nil)
+        #expect(metadata["budgetClosure"] as? String == "string")
+        #expect(metadata["budgetClosurePath"] as? String == "/text")
+        #expect(metadata["budgetClosureSynthesized"] as? String == #"["/citedPassages"]"#)
+        #expect(metadata["budgetClosureDiscarded"] as? Int == 1)
+        #expect(metadata["budgetClosureReason"] as? String == "budget")
+        #expect(metadata["incompleteOutput"] == nil)
+    }
+
+    /// A guard that did not arm says why.
+    @Test func unarmedGuardSaysWhy() {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let metadata = Self.metadata(Self.result(status: .budgetBelowMinimum))
+        #expect(metadata["budgetGuard"] as? Bool == false)
+        #expect(metadata["budgetGuardUnavailable"] as? String == "budgetBelowMinimum")
+        #expect(metadata["budgetClosure"] == nil)
+    }
+
+    /// An incomplete output from the closing zones has no closure keys.
+    @Test func incompleteOutputHasNoClosure() {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let metadata = Self.metadata(Self.result(status: .noCompletion, isComplete: false))
+        #expect(metadata["budgetGuard"] as? Bool == false)
+        #expect(metadata["budgetGuardUnavailable"] as? String == "noCompletion")
+        #expect(metadata.keys.allSatisfy { !$0.hasPrefix("budgetClosure") })
+    }
+
+    /// Pointers with `"` and `\` stay valid JSON and read back the same.
+    @Test func synthesizedPathsAreValidJSON() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let paths = [#"/a"b"#, #"/c\d"#, "/e~1f", ""]
+        let metadata = Self.metadata(Self.result(closure: Self.closure(synthesized: paths)))
+        let text = try #require(metadata["budgetClosureSynthesized"] as? String)
+        let decoded = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String]
+        #expect(decoded == paths)
+    }
+
+    /// The initializer stores `budgetGuard`; it is on by default.
+    @Test func initializerStoresTheFlag() {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let load: MLXLanguageModel.ProgressContainerLoader = { _, _ in throw LoadFailure() }
+        let location: @Sendable (String) -> URL = { _ in URL(fileURLWithPath: "/tmp") }
+        let configuration = ModelConfiguration(id: "org/repo")
+
+        let byDefault = MLXLanguageModel(
+            configuration: configuration, weightsLocation: location, load: load)
+        let off = MLXLanguageModel(
+            configuration: configuration, budgetGuard: false, weightsLocation: location,
+            load: load)
+        #expect(byDefault.budgetGuard)
+        #expect(!off.budgetGuard)
+    }
+
+    /// The deprecated initializer turns the guard on.
+    @available(*, deprecated, message: "Calls the deprecated initializer on purpose")
+    @Test func deprecatedInitializerTurnsTheGuardOn() {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let load: MLXLanguageModel.ContainerLoader = { _, _ in throw LoadFailure() }
+        let model = MLXLanguageModel(
+            configuration: ModelConfiguration(id: "org/repo"),
+            weightsLocation: { _ in URL(fileURLWithPath: "/tmp") }, load: load)
+        #expect(model.budgetGuard)
+    }
+}
+
+#endif
