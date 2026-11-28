@@ -116,6 +116,84 @@ public enum GuidedGenerationLoop {
         prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
         emit: (String) -> Bool
     ) throws -> Int {
+        let outcome = try core(
+            input: input, context: context, constraint: constraint, maxTokens: maxTokens,
+            vocabSize: vocabSize, kvCache: kvCache, kvBits: kvBits, kvGroupSize: kvGroupSize,
+            quantizedKVStart: quantizedKVStart,
+            policy: .legacy(
+                completionReserve: completionReserve, hardReserve: hardReserve,
+                closingBias: closingBias),
+            whitespaceBias: whitespaceBias, whitespaceTokenIDs: whitespaceTokenIDs,
+            diagnosticLog: diagnosticLog, logitProcessor: logitProcessor,
+            logitSampler: logitSampler, prefill: prefill, emit: emit)
+
+        // At the cap the output is incomplete (e.g., truncated JSON) unless
+        // the emitted tokens already let the grammar stop.
+        if !outcome.grammarStopped && outcome.tokenCount >= maxTokens {
+            var completeAtCap = false
+            if !outcome.consumerStopped {
+                // Ask the matcher, not the last mask, after dropping the
+                // fast-forward tokens the cap kept out of the output.
+                if outcome.unemittedFastForwardCount > 0 {
+                    try constraint.rollback(Int32(outcome.unemittedFastForwardCount))
+                }
+                completeAtCap = try constraint.canStop()
+            }
+            if !completeAtCap {
+                throw GuidedGenerationError.incompleteOutput
+            }
+        }
+
+        return outcome.tokenCount
+    }
+
+    /// How `core` samples near the budget.
+    enum Policy {
+        /// The closing zones: a soft bias toward closing tokens `completionReserve`
+        /// tokens before the cap, a hard one `hardReserve` tokens before.
+        case legacy(completionReserve: Int, hardReserve: Int, closingBias: MLXArray?)
+    }
+
+    /// How a `core` run ended.
+    private struct Outcome {
+        var tokenCount: Int
+        var grammarStopped: Bool
+        var consumerStopped: Bool
+        /// Fast-forward tokens the grammar accepted but the cap kept out of the output.
+        var unemittedFastForwardCount: Int
+    }
+
+    /// The loop behind `run`: prefill, sampling, fast-forward and output.
+    /// It does not decide whether the output is complete at the cap.
+    private static func core(
+        input: LMInput,
+        context: ModelContext,
+        constraint: GrammarConstraint,
+        maxTokens: Int,
+        vocabSize: Int,
+        kvCache: KVCacheConfiguration?,
+        kvBits: Int?,
+        kvGroupSize: Int,
+        quantizedKVStart: Int,
+        policy: Policy,
+        whitespaceBias: MLXArray?,
+        whitespaceTokenIDs: Set<Int>,
+        diagnosticLog: Bool,
+        logitProcessor: (any LogitProcessor)?,
+        logitSampler: (any LogitSampler)?,
+        prefill: PrefillParameters,
+        emit: (String) -> Bool
+    ) throws -> Outcome {
+        let completionReserve: Int
+        let hardReserve: Int
+        let closingBias: MLXArray?
+        switch policy {
+        case .legacy(let reserve, let hard, let bias):
+            completionReserve = reserve
+            hardReserve = hard
+            closingBias = bias
+        }
+
         let model = context.model
         let diagnosticSink = GuidedGenerationDiagnosticSink.current
         let generationParameters = GenerateParameters(
@@ -218,6 +296,62 @@ public enum GuidedGenerationLoop {
         // the first iteration). Subsequent arrays are built in the overlap window.
         var mask = try constraint.computeMask()
         var maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
+
+        /// Sends `ids` to the output; false when the consumer stops.
+        func emitTokens(_ ids: [Int], fastForward: Bool) -> Bool {
+            for id in ids {
+                if fastForward {
+                    processor?.didSample(token: MLXArray([Int32(id)]))
+                    diagnosticSink?.recordFastForwardToken(id)
+                } else {
+                    diagnosticSink?.recordSampledToken(id)
+                }
+                detokenizer.append(token: id)
+                processor?.didEmit(token: id)
+                if let text = detokenizer.next() {
+                    accumulatedText += text
+                    if !emit(text) { return false }
+                }
+                tokenCount += 1
+            }
+            return true
+        }
+
+        /// Feeds `tokens` to the model, then runs `overlap` on the CPU while
+        /// the GPU computes the logits after the last one.
+        func feed(_ tokens: [Int32], overlap: () throws -> Void) throws {
+            // One token per pass. Batching (T_q > 1 with populated cache) triggers
+            // an MLX bug: scaledDotProductAttention in .causal mode creates a
+            // mask of shape (T_q, T_q) instead of (T_q, T_kv), causing a
+            // broadcast failure on models with global attention layers
+            // (e.g., Gemma 3). Single-token passes (T_q=1) use the optimized
+            // Metal kernel and skip the mask entirely.
+            for (i, token) in tokens.enumerated() {
+                let tokenInput = LMInput.Text(tokens: MLXArray([token]))
+                let result = model(
+                    tokenInput[text: .newAxis],
+                    cache: cacheStorage.cache.isEmpty ? nil : cacheStorage.cache,
+                    state: modelState
+                )
+                cacheStorage.commitProcessedTokens(tokenInput.cacheSequenceLength)
+                modelState = result.state
+                if i == tokens.count - 1 {
+                    logits = result.logits
+                }
+            }
+
+            // Quantize the KV cache after the forward pass(es), matching the
+            // unconstrained TokenIterator. No-op unless `kvBits` is set.
+            kvCachePlan.apply(to: cacheStorage)
+
+            // Kick off GPU computation asynchronously
+            asyncEval(logits)
+
+            try overlap()
+
+            // Wait for GPU to finish (may already be done)
+            eval(logits)
+        }
 
         while tokenCount < maxTokens {
             // Cooperative cancellation: exit promptly when the enclosing Task
@@ -360,18 +494,11 @@ public enum GuidedGenerationLoop {
             // Commit to grammar
             let commitResult = try constraint.commitToken(Int32(token))
 
-            diagnosticSink?.recordSampledToken(tokenId)
             // Yield the sampled token
-            detokenizer.append(token: tokenId)
-            processor?.didEmit(token: tokenId)
-            if let text = detokenizer.next() {
-                accumulatedText += text
-                if !emit(text) {
-                    consumerStopped = true
-                    break
-                }
+            if !emitTokens([tokenId], fastForward: false) {
+                consumerStopped = true
+                break
             }
-            tokenCount += 1
 
             if diagnosticLog {
                 // Periodic progress logging (once per main loop iteration, not per FF token)
@@ -399,105 +526,23 @@ public enum GuidedGenerationLoop {
             // ONLY the jump-forward ids (the sampled token is not echoed
             // back by xgrammar), so use the array directly.
             let ffTokens: [Int32] = commitResult.tokens
+            let emittedFF = ffTokens.prefix(max(maxTokens - tokenCount, 0))
+            if !emitTokens(emittedFF.map(Int.init), fastForward: true) {
+                consumerStopped = true
+                break
+            }
+            if emittedFF.count < ffTokens.count {
+                unemittedFastForwardCount = ffTokens.count - emittedFF.count
+                break
+            }
 
-            if !ffTokens.isEmpty {
-                // Yield FF tokens to output. The caller's `emit`
-                // stop signal (`emit(text) == false`) must halt
-                // generation immediately, just like on the sampled-
-                // token path above. A bare `break` here would only
-                // exit the inner `for`, leaving the outer `while` to
-                // run another full iteration — wasting GPU work and
-                // violating the caller's stop contract. Propagate
-                // through `shouldStopAfterFF` and break the outer
-                // `while` after the FF block.
-                var shouldStopAfterFF = false
-                for (index, ffToken) in ffTokens.enumerated() {
-                    if tokenCount >= maxTokens {
-                        unemittedFastForwardCount = ffTokens.count - index
-                        shouldStopAfterFF = true
-                        break
-                    }
-                    processor?.didSample(token: MLXArray([ffToken]))
-                    diagnosticSink?.recordFastForwardToken(Int(ffToken))
-                    detokenizer.append(token: Int(ffToken))
-                    processor?.didEmit(token: Int(ffToken))
-                    if let text = detokenizer.next() {
-                        accumulatedText += text
-                        if !emit(text) {
-                            consumerStopped = true
-                            shouldStopAfterFF = true
-                            break
-                        }
-                    }
-                    tokenCount += 1
-                }
-
-                if shouldStopAfterFF { break }
-
-                // Feed the sampled token before its FF tokens, so later logits
-                // condition on the same tokens as the output.
-                // Batching (T_q > 1 with populated cache) triggers an MLX
-                // bug: scaledDotProductAttention in .causal mode creates a
-                // mask of shape (T_q, T_q) instead of (T_q, T_kv), causing
-                // a broadcast failure on models with global attention layers
-                // (e.g., Gemma 3). Single-token passes (T_q=1) use the
-                // optimized Metal kernel and skip the mask entirely.
-                let fedTokens = [Int32(tokenId)] + ffTokens
-                for (i, fedToken) in fedTokens.enumerated() {
-                    let tokenInput = LMInput.Text(tokens: MLXArray([fedToken]))
-                    let result = model(
-                        tokenInput[text: .newAxis],
-                        cache: cacheStorage.cache.isEmpty ? nil : cacheStorage.cache,
-                        state: modelState
-                    )
-                    cacheStorage.commitProcessedTokens(tokenInput.cacheSequenceLength)
-                    modelState = result.state
-                    // Only need logits from the last FF token
-                    if i == fedTokens.count - 1 {
-                        logits = result.logits
-                    }
-                }
-
-                // Quantize the KV cache after the forward pass(es), matching the
-                // unconstrained TokenIterator. No-op unless `kvBits` is set.
-                kvCachePlan.apply(to: cacheStorage)
-
-                // Kick off GPU computation asynchronously
-                asyncEval(logits)
-
-                // Overlap: compute the next mask AND build its sample array on the
-                // CPU while the GPU runs the forward pass.
+            // Feed the sampled token before its FF tokens, so later logits
+            // condition on the same tokens as the output. Overlap: compute the
+            // next mask AND build its sample array on the CPU while the GPU
+            // runs the forward pass.
+            try feed([Int32(tokenId)] + ffTokens) {
                 mask = try constraint.computeMask()
                 maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
-
-                // Wait for GPU to finish (may already be done)
-                eval(logits)
-            } else {
-                // Normal single-token forward pass (lazy)
-                let nextInput = LMInput.Text(tokens: MLXArray([Int32(token)]))
-                let result = model(
-                    nextInput[text: .newAxis],
-                    cache: cacheStorage.cache.isEmpty ? nil : cacheStorage.cache,
-                    state: modelState
-                )
-                cacheStorage.commitProcessedTokens(nextInput.cacheSequenceLength)
-                modelState = result.state
-                logits = result.logits
-
-                // Quantize the KV cache after the forward pass, matching the
-                // unconstrained TokenIterator. No-op unless `kvBits` is set.
-                kvCachePlan.apply(to: cacheStorage)
-
-                // Kick off GPU computation asynchronously
-                asyncEval(logits)
-
-                // Overlap: compute the next mask AND build its sample array on the
-                // CPU while the GPU runs the forward pass.
-                mask = try constraint.computeMask()
-                maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
-
-                // Wait for GPU to finish (may already be done)
-                eval(logits)
             }
         }
 
@@ -522,24 +567,10 @@ public enum GuidedGenerationLoop {
         diagnosticSink?.recordTermination(
             grammarTerminated: grammarStopped, generatedTokenCount: tokenCount)
 
-        // At the cap the output is incomplete (e.g., truncated JSON) unless
-        // the emitted tokens already let the grammar stop.
-        if !grammarStopped && tokenCount >= maxTokens {
-            var completeAtCap = false
-            if !consumerStopped {
-                // Ask the matcher, not the last mask, after dropping the
-                // fast-forward tokens the cap kept out of the output.
-                if unemittedFastForwardCount > 0 {
-                    try constraint.rollback(Int32(unemittedFastForwardCount))
-                }
-                completeAtCap = try constraint.canStop()
-            }
-            if !completeAtCap {
-                throw GuidedGenerationError.incompleteOutput
-            }
-        }
-
-        return tokenCount
+        return Outcome(
+            tokenCount: tokenCount, grammarStopped: grammarStopped,
+            consumerStopped: consumerStopped,
+            unemittedFastForwardCount: unemittedFastForwardCount)
     }
 
     // MARK: - Internal (visible for testing)
