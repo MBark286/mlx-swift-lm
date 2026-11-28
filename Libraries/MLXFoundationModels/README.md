@@ -110,6 +110,9 @@ The response metadata says what happened:
 A value the guard writes is the shortest it finds, so a boolean it writes is `false`: check `budgetClosureSynthesized` before you trust one.
 Tool calls do not use the guard.
 
+An array with no item limit can go on until the token limit, and the guard then closes it there.
+When the domain has a maximum, limit the array with a count guide such as `@Guide(.maximumCount(10))`, or pass `unboundedArrayItemLimit:` to the initializer to add that `maxItems` to every array of the schema that has none.
+
 ## Availability
 
 `MLXLanguageModel` exposes an `availability` property — `.available`, `.downloading`, `.unavailable(...)` — for gating on model and download state.
