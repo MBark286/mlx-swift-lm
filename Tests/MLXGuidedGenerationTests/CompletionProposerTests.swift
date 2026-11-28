@@ -122,6 +122,25 @@ struct CompletionProposerTests {
         #expect(session.proposer.walkCount == 1)
     }
 
+    /// A special token is never part of a completion, even when it is the
+    /// longest match: the proposer encodes again without it.
+    @Test func specialTokensAreExcluded() throws {
+        let host = HarnessTokenizer(pieces: [#""}"#])
+        let tokenizer = try host.makeGrammarTokenizer()
+        #expect(tokenizer.decodedBytes(of: 256) == Array(#""}"#.utf8))
+        for (special, tokens) in [(false, [Int32(256)]), (true, [0x22, 0x7D])] {
+            let constraint = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: Self.oneString)
+            let prefix = Array(#"{"s":"ab"#.utf8)
+            try constraint.acceptBytes(prefix)
+            var tracker = JSONLexicalTracker()
+            tracker.consume(prefix)
+            var proposer = CompletionProposer(excluded: []) { special && $0 == 256 }
+            let proposal = try proposer.propose(
+                at: tracker, constraint: constraint, tokenizer: tokenizer, remainingTokens: 64)
+            #expect(proposal?.tokens == tokens)
+        }
+    }
+
     /// A completion that starts with the forced tail is never reused.
     @Test func forcedTailIsNotReused() throws {
         var session = try Session(schema: Self.colors, prefix: #"{"s":"gre"#)

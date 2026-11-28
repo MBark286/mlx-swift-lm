@@ -28,11 +28,16 @@ struct CompletionProposer {
     private var tokenCache: [[UInt8]: [Int32]] = [:]
     /// Walks run so far; tests read it to tell reuse from a walk.
     private(set) var walkCount = 0
-    /// Token ids the completion must never use.
-    let excluded: [Int32]
+    /// Token ids the completion must never use. Special tokens join it when
+    /// an encoding first picks them.
+    private(set) var excluded: [Int32]
+    /// Whether an id is a special token of the model, such as `<|im_start|>`.
+    private let isSpecial: (Int32) -> Bool
+    private var checkedIDs: Set<Int32> = []
 
-    init(excluded: [Int32]) {
+    init(excluded: [Int32], isSpecial: @escaping (Int32) -> Bool = { _ in false }) {
         self.excluded = excluded
+        self.isSpecial = isSpecial
     }
 
     mutating func record(stepBytes: [UInt8]) {
@@ -96,7 +101,7 @@ struct CompletionProposer {
         if let cached = tokenCache[bytes] {
             tokens = cached
         } else {
-            guard let encoded = tokenizer.encode(bytes, excluding: excluded) else { return nil }
+            guard let encoded = encode(bytes, tokenizer: tokenizer) else { return nil }
             tokenCache[bytes] = encoded
             tokens = encoded
         }
@@ -105,6 +110,21 @@ struct CompletionProposer {
         lastStartedInString = inString
         bytesSinceLast = []
         return Proposal(bytes: bytes, tokens: tokens)
+    }
+
+    /// Encodes `bytes` without excluded ids, and again without any special
+    /// token the encoding picked.
+    private mutating func encode(_ bytes: [UInt8], tokenizer: GrammarTokenizer) -> [Int32]? {
+        while true {
+            guard let encoded = tokenizer.encode(bytes, excluding: excluded) else { return nil }
+            var special: [Int32] = []
+            for id in encoded where !checkedIDs.contains(id) {
+                checkedIDs.insert(id)
+                if isSpecial(id) { special.append(id) }
+            }
+            if special.isEmpty { return encoded }
+            excluded += special
+        }
     }
 
     // MARK: - Walk

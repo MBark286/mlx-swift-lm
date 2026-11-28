@@ -7,25 +7,52 @@ import MLXNN
 
 @testable import MLXGuidedGeneration
 
-/// Byte tokenizer for loop tests: ids 0...254 are bytes, 255 is EOS.
+/// Byte tokenizer for loop tests: ids 0...254 are bytes, 255 is EOS, and
+/// `pieces` follow from 256.
 struct HarnessTokenizer: MLXLMCommon.Tokenizer {
     static let eosTokenId = 255
 
     /// A byte id to report as the unknown token, or nil for none.
     var unknownByte: Int?
+    /// Tokens of more than one byte, with ids from 256 in order.
+    var pieces: [String] = []
 
     /// Number of token ids, and the default width of a logit row.
-    var vocabularySize: Int { 256 }
+    var vocabularySize: Int { 256 + pieces.count }
 
-    func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.utf8.map(Int.init) }
+    /// Longest match over `pieces` at each position, else one byte.
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        let bytes = Array(text.utf8)
+        var ids: [Int] = []
+        var position = 0
+        while position < bytes.count {
+            let rest = bytes[position...]
+            let match = pieces.enumerated()
+                .filter { rest.starts(with: $0.element.utf8) }
+                .max { $0.element.utf8.count < $1.element.utf8.count }
+            if let match {
+                ids.append(256 + match.offset)
+                position += match.element.utf8.count
+            } else {
+                ids.append(Int(bytes[position]))
+                position += 1
+            }
+        }
+        return ids
+    }
 
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
-        let bytes = tokenIds.filter { $0 != Self.eosTokenId }.map { UInt8(truncatingIfNeeded: $0) }
+        let bytes = tokenIds.flatMap { id -> [UInt8] in
+            if id == Self.eosTokenId { return [] }
+            if id >= 256 { return Array(pieces[id - 256].utf8) }
+            return [UInt8(truncatingIfNeeded: id)]
+        }
         return String(decoding: bytes, as: UTF8.self)
     }
 
     func convertTokenToId(_ token: String) -> Int? {
         if token == "<eos>" { return Self.eosTokenId }
+        if let index = pieces.firstIndex(of: token) { return 256 + index }
         guard token.unicodeScalars.count == 1, let scalar = token.unicodeScalars.first,
             scalar.value < UInt32(Self.eosTokenId)
         else { return nil }
@@ -34,6 +61,7 @@ struct HarnessTokenizer: MLXLMCommon.Tokenizer {
 
     func convertIdToToken(_ id: Int) -> String? {
         if id == Self.eosTokenId { return "<eos>" }
+        if id >= 256 { return id - 256 < pieces.count ? pieces[id - 256] : nil }
         guard id >= 0, id < Self.eosTokenId else { return nil }
         return String(UnicodeScalar(UInt8(id)))
     }
@@ -47,8 +75,11 @@ struct HarnessTokenizer: MLXLMCommon.Tokenizer {
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] { [] }
 
-    /// The vocabulary as xgrammar reads it: one `<0xNN>` piece per id.
-    var grammarVocabulary: [String] { (0 ..< 256).map { String(format: "<0x%02X>", $0) } }
+    /// The vocabulary as xgrammar reads it: one `<0xNN>` piece per byte id,
+    /// then the pieces as text.
+    var grammarVocabulary: [String] {
+        (0 ..< 256).map { String(format: "<0x%02X>", $0) } + pieces
+    }
 
     func makeGrammarTokenizer(stopTokenIds: [Int] = []) throws -> GrammarTokenizer {
         try GrammarTokenizer(
@@ -70,6 +101,10 @@ indirect enum LogitsPolicy {
     /// `.script(prefix)` while the output is a strict prefix of `prefix`, then
     /// the second policy, which sees the whole output.
     case then(prefix: String, LogitsPolicy)
+    /// Every logit is NaN.
+    case nanRow
+    /// Every logit is -inf.
+    case allMinusInfinity
 
     func row(emitted: [Int], vocabularySize: Int, magnitude: Float) -> [Float] {
         switch self {
@@ -93,6 +128,10 @@ indirect enum LogitsPolicy {
                     emitted: emitted, vocabularySize: vocabularySize, magnitude: magnitude)
             }
             return next.row(emitted: emitted, vocabularySize: vocabularySize, magnitude: magnitude)
+        case .nanRow:
+            return Array(repeating: .nan, count: vocabularySize)
+        case .allMinusInfinity:
+            return Array(repeating: -.infinity, count: vocabularySize)
         }
     }
 
@@ -174,8 +213,10 @@ struct GuidedRun {
     var text = ""
     /// Output tokens, as `didEmit` saw them.
     var tokenIDs: [Int] = []
-    /// What `run` returned, or nil when it threw.
+    /// What `run` returned, or nil when it threw or `generate` ran.
     var returnedCount: Int?
+    /// What `generate` returned, or nil when it threw or `run` ran.
+    var result: GuidedGenerationResult?
     var error: (any Error)?
     /// Tokens fed to the model after the prompt.
     var fed: [Int] = []
@@ -210,8 +251,10 @@ private struct HarnessInputProcessor: UserInputProcessor {
 }
 
 /// Runs `GuidedGenerationLoop.run` with a `PolicyModel` and the prompt `[1, 2, 3]`.
+/// With `budgetGuard` set, it runs `generate` instead, with the same closing zones.
 ///
 /// `logitDim` sets the model's logit width; it defaults to the vocabulary size.
+/// `stopAfterEmits` makes `emit` return false on that call.
 /// `rawMaskHook` changes every mask xgrammar fills, before anything reads it.
 /// `grammarTokenizer` builds the grammar's tokenizer from the loop's stops, to
 /// give the grammar other stops than the loop.
@@ -230,6 +273,10 @@ func runLoop(
     completionReserve: Int = 64,
     hardReserve: Int = 0,
     closingBias: MLXArray? = nil,
+    whitespaceBias: MLXArray? = nil,
+    whitespaceTokenIDs: Set<Int> = [],
+    budgetGuard: Bool? = nil,
+    stopAfterEmits: Int? = nil,
     sampler: (any LogitSampler)? = nil,
     rawMaskHook: (@Sendable (MaskResult) -> MaskResult)? = nil,
     grammarTokenizer makeGrammar: ((_ loopStops: [Int]) throws -> GrammarTokenizer)? = nil
@@ -266,17 +313,36 @@ func runLoop(
 
     var run = GuidedRun()
     var text = ""
+    var emits = 0
+    let emit = { (delta: String) -> Bool in
+        text += delta
+        emits += 1
+        return emits != stopAfterEmits
+    }
     do {
-        run.returnedCount = try GuidedGenerationLoop.run(
-            input: LMInput(tokens: MLXArray(prompt)), context: context,
-            constraint: constraint, maxTokens: maxTokens,
-            vocabSize: grammarTokenizer.vocabSize,
-            completionReserve: completionReserve, hardReserve: hardReserve,
-            closingBias: closingBias,
-            logitProcessor: EmitRecorder(emitted: emitted), logitSampler: sampler
-        ) { delta in
-            text += delta
-            return true
+        if let budgetGuard {
+            run.result = try GuidedGenerationLoop.generate(
+                input: LMInput(tokens: MLXArray(prompt)), context: context,
+                constraint: constraint, maxTokens: maxTokens,
+                vocabSize: grammarTokenizer.vocabSize, budgetGuard: budgetGuard,
+                legacyZones: closingBias.map {
+                    GuidedLegacyZones(
+                        completionReserve: completionReserve, hardReserve: hardReserve,
+                        closingBias: $0)
+                },
+                whitespaceBias: whitespaceBias, whitespaceTokenIDs: whitespaceTokenIDs,
+                logitProcessor: EmitRecorder(emitted: emitted), logitSampler: sampler,
+                emit: emit)
+        } else {
+            run.returnedCount = try GuidedGenerationLoop.run(
+                input: LMInput(tokens: MLXArray(prompt)), context: context,
+                constraint: constraint, maxTokens: maxTokens,
+                vocabSize: grammarTokenizer.vocabSize,
+                completionReserve: completionReserve, hardReserve: hardReserve,
+                closingBias: closingBias, whitespaceBias: whitespaceBias,
+                whitespaceTokenIDs: whitespaceTokenIDs,
+                logitProcessor: EmitRecorder(emitted: emitted), logitSampler: sampler,
+                emit: emit)
         }
     } catch {
         run.error = error
@@ -287,4 +353,45 @@ func runLoop(
     run.modelCalls = history.calls
     run.processCalls = emitted.processCalls
     return run
+}
+
+/// Runs the loop with the reserves and biases of
+/// `MLXLanguageModel.runSchemaGeneration`, on a new CPU stream. By default it
+/// runs `generate` with the budget guard; `budgetGuard: nil` runs `run`.
+func runAdapterLike(
+    schema: String,
+    tokenizer: HarnessTokenizer = HarnessTokenizer(),
+    policy: LogitsPolicy,
+    maxTokens: Int,
+    magnitude: Float = 20,
+    fastForward: Bool = true,
+    budgetGuard: Bool? = true,
+    stopAfterEmits: Int? = nil,
+    sampler: (any LogitSampler)? = nil
+) throws -> GuidedRun {
+    try Stream.withNewDefaultStream(device: .cpu) {
+        let structuralReserve = CompletionReserve.estimate(
+            schemaJSON: schema, tokenizer: tokenizer)
+        let whitespace = WhitespaceTokenBias.compute(tokenizer: tokenizer)
+        return try runLoop(
+            source: .jsonSchema(schema), tokenizer: tokenizer, policy: policy,
+            maxTokens: maxTokens, magnitude: magnitude, fastForward: fastForward,
+            completionReserve: max(structuralReserve * 3, maxTokens / 4),
+            hardReserve: structuralReserve * 8,
+            closingBias: ClosingTokenBias.compute(
+                tokenizer: tokenizer, eosTokenId: tokenizer.eosTokenId),
+            whitespaceBias: whitespace.bias, whitespaceTokenIDs: whitespace.tokenIDs,
+            budgetGuard: budgetGuard, stopAfterEmits: stopAfterEmits, sampler: sampler)
+    }
+}
+
+/// Whether `text` is a complete instance of `schema`, on a new constraint
+/// without fast-forward.
+func isCompleteInstance(_ text: String, schema: String, tokenizer: HarnessTokenizer)
+    throws -> Bool
+{
+    let constraint = try GrammarConstraint(
+        tokenizer: tokenizer.makeGrammarTokenizer(), jsonSchema: schema)
+    guard (try? constraint.acceptBytes(Array(text.utf8))) != nil else { return false }
+    return try constraint.canStop()
 }

@@ -115,6 +115,54 @@ print(output)  // valid JSON matching `schema`
 > `GrammarConstraint` from a background task before the user-visible request
 > removes the blocking window entirely.
 
+### Ending within the token budget
+
+`GuidedGenerationLoop.run` stops at `maxTokens`, and a JSON output cut there is incomplete: it throws `GuidedGenerationError.incompleteOutput`.
+`GuidedGenerationLoop.generate` takes the same parameters and adds a budget guard, which ends the output as a complete sentence of the grammar within `maxTokens`.
+
+```swift
+let result = try GuidedGenerationLoop.generate(
+    input: input,
+    context: context,
+    constraint: constraint,
+    maxTokens: 256,
+    vocabSize: grammarTokenizer.vocabSize
+) { delta in
+    output += delta
+    return true
+}
+if let closure = result.closure {
+    // The guard closed the output: `closure.cut` says what was cut, at `closure.path`.
+}
+```
+
+How it works: the loop keeps ready a completion that the grammar verified from the last clean place in the output, such as after a complete value, and that fits in the tokens left.
+When the model's next tokens would not leave room for it, the loop drops the tokens after that place and writes the completion instead of sampling.
+
+With the guard armed (`result.guardStatus == .active`), for any model, any logits (NaN and infinities included) and any sampler, unless the task is cancelled, `emit` returns false, or the model or the grammar throws:
+
+- `generate` returns normally and emits at most `maxTokens` tokens;
+- the output is a complete sentence of the grammar;
+- `result.closure` is nil only when the model itself ended a complete output;
+- the loop writes only bytes the grammar forces and printable ASCII bytes without `\`, and for JSON it starts from a clean place: never inside an escape, a partial character, a key, or a number the model could still make longer.
+
+The guarantee assumes that xgrammar's rollback restores the matcher exactly.
+That does not hold for grammars with token budget rules (`max_tokens` in EBNF or in structural tags): the guarantee does not cover them.
+JSON schemas never produce such rules.
+
+The guard does not arm when the grammar knows no stop token, when no completion is found at the start, or when the shortest one needs more than `maxTokens`.
+Then `generate` runs as `run` does, with the closing zones of `legacyZones`, and `result.guardStatus` says why.
+It never throws `incompleteOutput`: it returns `result.isComplete == false`.
+
+Limits:
+
+- Inside a string with `enum`, `format`, `pattern` or `minLength` there is a checkpoint only when the grammar lets the string close or forces all the rest of it.
+  Otherwise, if the budget ends there, what the model had written in that string is discarded, and the guard writes the value.
+- A value the guard writes is the shortest it finds, not what the model meant: an empty string, the number `0`, the boolean `false`, the first `enum` value it reaches.
+  `closure.synthesizedPaths` lists these values.
+- A text cut by the budget stays cut: `closure.cut == .string` and `closure.path` tell where.
+- With `format` and `pattern` the first completion can be long (about 300 bytes for an email), so with a small budget the guard may not arm.
+
 ## Why it is bundled this way
 
 The engine is backed by [XGrammar](https://github.com/mlc-ai/xgrammar), which we vendor in-repo and compile here rather than depend on the official XGrammar Swift package. Compiling it ourselves lets us rename its C++ namespace so our copy cannot collide with any other XGrammar linked into the same binary. Anyone else who depends on XGrammar can link their own copy alongside ours, each working independently.

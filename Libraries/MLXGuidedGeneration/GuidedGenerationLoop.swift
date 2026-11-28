@@ -129,22 +129,137 @@ public enum GuidedGenerationLoop {
 
         // At the cap the output is incomplete (e.g., truncated JSON) unless
         // the emitted tokens already let the grammar stop.
-        if !outcome.grammarStopped && outcome.tokenCount >= maxTokens {
-            var completeAtCap = false
-            if !outcome.consumerStopped {
-                // Ask the matcher, not the last mask, after dropping the
-                // fast-forward tokens the cap kept out of the output.
-                if outcome.unemittedFastForwardCount > 0 {
-                    try constraint.rollback(Int32(outcome.unemittedFastForwardCount))
-                }
-                completeAtCap = try constraint.canStop()
-            }
-            if !completeAtCap {
-                throw GuidedGenerationError.incompleteOutput
-            }
+        if !outcome.grammarStopped && outcome.tokenCount >= maxTokens,
+            try !zonesOutputIsComplete(outcome, constraint: constraint, maxTokens: maxTokens)
+        {
+            throw GuidedGenerationError.incompleteOutput
         }
 
         return outcome.tokenCount
+    }
+
+    /// Runs guided generation with a budget guard that always ends the output
+    /// as a complete sentence of the grammar within `maxTokens`.
+    ///
+    /// The loop keeps ready a completion that the grammar verified from the
+    /// last clean place in the output and that fits in the tokens left. When the
+    /// model's next tokens would not leave room for it, the loop drops the steps
+    /// after that place and writes the completion instead of sampling.
+    /// ``GuidedGenerationResult/closure`` describes what was cut.
+    ///
+    /// The guard arms only when the grammar knows a stop token and a completion
+    /// from the start fits in `maxTokens`; ``GuidedGenerationResult/guardStatus``
+    /// tells. Otherwise, and with `budgetGuard: false`, the loop runs as `run`
+    /// does, with the closing zones of `legacyZones` (none when nil).
+    ///
+    /// The guarantee assumes that xgrammar's rollback restores the matcher
+    /// exactly. That does not hold for grammars with token budget rules
+    /// (`max_tokens`), which JSON schemas never produce.
+    ///
+    /// Takes the same parameters as `run`, with `budgetGuard` and `legacyZones`
+    /// in place of the closing zone parameters. The constraint must be at the
+    /// grammar's start.
+    ///
+    /// - Returns: How the generation ended. It never throws
+    ///   `GuidedGenerationError.incompleteOutput`: it returns
+    ///   `isComplete == false` instead.
+    /// - Throws: `CancellationError`, and the other errors of `run` on the
+    ///   path without the guard.
+    @discardableResult
+    public static func generate(
+        input: LMInput,
+        context: ModelContext,
+        constraint: GrammarConstraint,
+        maxTokens: Int,
+        vocabSize: Int,
+        kvCache: KVCacheConfiguration? = nil,
+        kvBits: Int? = nil,
+        kvGroupSize: Int = 64,
+        quantizedKVStart: Int = 0,
+        budgetGuard: Bool = true,
+        legacyZones: GuidedLegacyZones? = nil,
+        whitespaceBias: MLXArray? = nil,
+        whitespaceTokenIDs: Set<Int> = [],
+        diagnosticLog: Bool = false,
+        logitProcessor: (any LogitProcessor)? = nil,
+        logitSampler: (any LogitSampler)? = nil,
+        prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
+        emit: (String) -> Bool
+    ) throws -> GuidedGenerationResult {
+        var status = GuidedGenerationResult.GuardStatus.notRequested
+        var minimumTokens: Int?
+        var policy = Policy.legacy(
+            completionReserve: legacyZones?.completionReserve ?? 0,
+            hardReserve: legacyZones?.hardReserve ?? 0, closingBias: legacyZones?.closingBias)
+        if budgetGuard {
+            let armed = try armGuard(context: context, constraint: constraint, maxTokens: maxTokens)
+            status = armed.status
+            minimumTokens = armed.minimumTokens
+            if let guarded = armed.guard { policy = .guarded(guarded) }
+        }
+
+        let outcome = try core(
+            input: input, context: context, constraint: constraint, maxTokens: maxTokens,
+            vocabSize: vocabSize, kvCache: kvCache, kvBits: kvBits, kvGroupSize: kvGroupSize,
+            quantizedKVStart: quantizedKVStart, policy: policy,
+            whitespaceBias: whitespaceBias, whitespaceTokenIDs: whitespaceTokenIDs,
+            diagnosticLog: diagnosticLog, logitProcessor: logitProcessor,
+            logitSampler: logitSampler, prefill: prefill, emit: emit)
+
+        let isComplete: Bool
+        if case .guarded = policy {
+            isComplete = outcome.grammarStopped && !outcome.consumerStopped
+        } else {
+            isComplete = try zonesOutputIsComplete(
+                outcome, constraint: constraint, maxTokens: maxTokens)
+        }
+        return GuidedGenerationResult(
+            tokenCount: outcome.tokenCount, isComplete: isComplete,
+            stoppedByConsumer: outcome.consumerStopped, guardStatus: status,
+            minimumTokens: minimumTokens, closure: outcome.closure)
+    }
+
+    /// Arms the budget guard before the prefill, or says why it cannot.
+    private static func armGuard(
+        context: ModelContext, constraint: GrammarConstraint, maxTokens: Int
+    ) throws -> (
+        status: GuidedGenerationResult.GuardStatus, minimumTokens: Int?, guard: BudgetGuard?
+    ) {
+        guard !constraint.stopTokenIDs.isEmpty else { return (.stopTokenUnregistered, nil, nil) }
+        let tokenizer = context.tokenizer
+        let grammarTokenizer = constraint.grammarTokenizer
+        // Stops the grammar treats as text must not appear in a completion.
+        let excluded = stopTokenIDs(tokenizer: tokenizer, configuration: context.configuration)
+            .subtracting(constraint.stopTokenIDs)
+            .filter { $0 >= 0 && $0 < grammarTokenizer.vocabSize }.sorted().map(Int32.init)
+        var proposer = CompletionProposer(excluded: excluded) { id in
+            // A special token's text disappears when special tokens are skipped.
+            tokenizer.decode(tokenIds: [Int(id)], skipSpecialTokens: true).isEmpty
+                && !tokenizer.decode(tokenIds: [Int(id)], skipSpecialTokens: false).isEmpty
+        }
+        guard
+            let start = try proposer.propose(
+                at: JSONLexicalTracker(), constraint: constraint, tokenizer: grammarTokenizer,
+                remainingTokens: maxTokens)
+        else { return (.noCompletion, nil, nil) }
+        guard start.tokens.count <= maxTokens else {
+            return (.budgetBelowMinimum, start.tokens.count, nil)
+        }
+        return (.active, start.tokens.count, BudgetGuard(start: start, proposer: proposer))
+    }
+
+    /// Whether a run with the closing zones left a complete output. At the
+    /// cap it asks the matcher, after dropping the fast-forward tokens the cap
+    /// kept out of the output.
+    private static func zonesOutputIsComplete(
+        _ outcome: Outcome, constraint: GrammarConstraint, maxTokens: Int
+    ) throws -> Bool {
+        if outcome.grammarStopped { return true }
+        guard outcome.tokenCount >= maxTokens, !outcome.consumerStopped else { return false }
+        if outcome.unemittedFastForwardCount > 0 {
+            try constraint.rollback(Int32(outcome.unemittedFastForwardCount))
+        }
+        return try constraint.canStop()
     }
 
     /// How `core` samples near the budget.
@@ -152,6 +267,8 @@ public enum GuidedGenerationLoop {
         /// The closing zones: a soft bias toward closing tokens `completionReserve`
         /// tokens before the cap, a hard one `hardReserve` tokens before.
         case legacy(completionReserve: Int, hardReserve: Int, closingBias: MLXArray?)
+        /// The budget guard, armed.
+        case guarded(BudgetGuard)
     }
 
     /// How a `core` run ended.
@@ -161,6 +278,16 @@ public enum GuidedGenerationLoop {
         var consumerStopped: Bool
         /// Fast-forward tokens the grammar accepted but the cap kept out of the output.
         var unemittedFastForwardCount: Int
+        var closure: GuidedBudgetClosure?
+    }
+
+    /// Why `core` sends a token to the output.
+    private enum EmittedToken {
+        case sampled, fastForward
+        /// A held step of the guarded loop, recorded when it was accepted.
+        case held
+        /// A closing token of the guarded loop.
+        case forced
     }
 
     /// The loop behind `run`: prefill, sampling, fast-forward and output.
@@ -184,14 +311,17 @@ public enum GuidedGenerationLoop {
         prefill: PrefillParameters,
         emit: (String) -> Bool
     ) throws -> Outcome {
-        let completionReserve: Int
-        let hardReserve: Int
-        let closingBias: MLXArray?
+        var completionReserve = 0
+        var hardReserve = 0
+        var closingBias: MLXArray?
+        var budgetGuard: BudgetGuard?
         switch policy {
         case .legacy(let reserve, let hard, let bias):
             completionReserve = reserve
             hardReserve = hard
             closingBias = bias
+        case .guarded(let guarded):
+            budgetGuard = guarded
         }
 
         let model = context.model
@@ -295,16 +425,24 @@ public enum GuidedGenerationLoop {
         // Pre-compute the first mask + its sample array (no overlap possible for
         // the first iteration). Subsequent arrays are built in the overlap window.
         var mask = try constraint.computeMask()
-        var maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
+        var maskArray =
+            budgetGuard == nil
+            ? buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim) : nil
+        var closure: GuidedBudgetClosure?
 
         /// Sends `ids` to the output; false when the consumer stops.
-        func emitTokens(_ ids: [Int], fastForward: Bool) -> Bool {
+        func emitTokens(_ ids: [Int], as kind: EmittedToken) -> Bool {
             for id in ids {
-                if fastForward {
+                switch kind {
+                case .sampled:
+                    diagnosticSink?.recordSampledToken(id)
+                case .fastForward:
                     processor?.didSample(token: MLXArray([Int32(id)]))
                     diagnosticSink?.recordFastForwardToken(id)
-                } else {
-                    diagnosticSink?.recordSampledToken(id)
+                case .held:
+                    break
+                case .forced:
+                    processor?.didSample(token: MLXArray([Int32(id)]))
                 }
                 detokenizer.append(token: id)
                 processor?.didEmit(token: id)
@@ -353,7 +491,199 @@ public enum GuidedGenerationLoop {
             eval(logits)
         }
 
-        while tokenCount < maxTokens {
+        if var budget = budgetGuard {
+            // The guarded loop. Every rollback of an accepted step ends the
+            // generation: some models keep a state that does not rewind.
+            let grammarTokenizer = constraint.grammarTokenizer
+            let declaredStops = constraint.stopTokenIDs
+            let textStops = stopTokenIDs.subtracting(declaredStops)
+                .filter { $0 >= 0 && $0 < vocabSize }.sorted()
+            var allowed = AllowedTokens(
+                mask: mask, vocabSize: vocabSize, logitDim: logitDim, textStops: textStops,
+                declaredStops: declaredStops)
+
+            func bytes(of ids: [Int]) -> [UInt8] {
+                ids.flatMap { grammarTokenizer.decodedBytes(of: Int32($0)) ?? [] }
+            }
+
+            /// Emits the held steps `checkpoint` covers and makes it the firm one.
+            func promote(_ checkpoint: BudgetGuard.Checkpoint) -> Bool {
+                let steps = budget.held.prefix(checkpoint.coveredSteps)
+                budget.held.removeFirst(checkpoint.coveredSteps)
+                budget.firm = checkpoint
+                budget.firm.coveredSteps = 0
+                for step in steps {
+                    if !emitTokens(step.tokenIDs, as: .held) { return false }
+                }
+                return true
+            }
+
+            /// The model ended the output: emit every held step.
+            func endNaturally() {
+                grammarStopped = true
+                for step in budget.held {
+                    if !emitTokens(step.tokenIDs, as: .held) {
+                        consumerStopped = true
+                        return
+                    }
+                }
+            }
+
+            /// Drops the held steps after the target checkpoint and writes its
+            /// completion. The model is never called again.
+            func force(_ reason: GuidedBudgetClosure.Reason, extra: [UInt8]) throws {
+                let (target, isSoft) = budget.target(extra: extra)
+                let wanted = budget.wanted(after: target, extra: extra)
+                let discarded = budget.held[target.coveredSteps...].reduce(0) {
+                    $0 + $1.tokenIDs.count
+                }
+                if discarded > 0 { try constraint.rollback(Int32(discarded)) }
+                if isSoft, !promote(target) {
+                    consumerStopped = true
+                    return
+                }
+
+                // The same bytes the walk accepted from this state, so they cannot fail.
+                var closed = false
+                do {
+                    try constraint.acceptBytes(target.bytes)
+                    closed = try constraint.commitToken(Int32(declaredStops[0])).isTerminated
+                } catch {
+                    throw GrammarError.commitFailed(
+                        "budget guard: verified completion rejected: \(error)")
+                }
+                guard closed else {
+                    throw GrammarError.commitFailed("budget guard: verified completion rejected")
+                }
+
+                if !emitTokens(target.tokens.map(Int.init), as: .forced) {
+                    consumerStopped = true
+                    return
+                }
+                let (cut, path) = BudgetGuard.classify(
+                    target.tracker, wanted: wanted, completion: target.bytes)
+                closure = GuidedBudgetClosure(
+                    cut: cut, reason: reason, path: path,
+                    synthesizedPaths: BudgetGuard.synthesizedPaths(
+                        from: target.tracker, completion: target.bytes),
+                    forcedTokenCount: target.tokens.count, discardedTokenCount: discarded)
+                grammarStopped = true
+                if diagnosticLog {
+                    logger.info(
+                        "[GuidedGen] Budget guard closed the output: \(reason.rawValue), cut \(cut.rawValue) at \(path)"
+                    )
+                }
+            }
+
+            while true {
+                try Task.checkCancellation()
+
+                // An empty mask is an invalid sample too.
+                guard allowed.any else {
+                    try force(.invalidSample, extra: [])
+                    break
+                }
+                let whitespace =
+                    mask.needsApply && whitespaceTracker.isActive ? whitespaceBias : nil
+                let token = sampleAllowed(
+                    logits: logits, allowed: allowed.array, bias: whitespace,
+                    logitProcessor: processor, logitSampler: logitSampler)
+                let isAllowed = allowed.contains(token)
+
+                if budget.count >= maxTokens {
+                    if isAllowed && stopTokenIDs.contains(token) {
+                        processor?.didSample(token: MLXArray([Int32(token)]))
+                        endNaturally()
+                    } else {
+                        try force(.budget, extra: bytes(of: [token]))
+                    }
+                    break
+                }
+                guard isAllowed else {
+                    try force(.invalidSample, extra: [])
+                    break
+                }
+                if stopTokenIDs.contains(token) {
+                    processor?.didSample(token: MLXArray([Int32(token)]))
+                    endNaturally()
+                    break
+                }
+
+                let result = try constraint.commitToken(Int32(token))
+                let step = [token] + result.tokens.map(Int.init)
+                let stepBytes = bytes(of: step)
+                if !result.isTerminated && budget.count + step.count > maxTokens {
+                    // The step never reaches the model.
+                    try constraint.rollback(Int32(step.count))
+                    try force(.budget, extra: stepBytes)
+                    break
+                }
+
+                for (index, id) in step.enumerated() {
+                    processor?.didSample(token: MLXArray([Int32(id)]))
+                    if index == 0 {
+                        diagnosticSink?.recordSampledToken(id)
+                    } else {
+                        diagnosticSink?.recordFastForwardToken(id)
+                    }
+                }
+                if whitespaceBias != nil {
+                    _ = whitespaceTracker.record(tokenID: token)
+                }
+                let events = budget.tracker.consume(stepBytes)
+                budget.proposer.record(stepBytes: stepBytes)
+                budget.held.append(BudgetGuard.Step(tokenIDs: step, bytes: stepBytes))
+                budget.count += step.count
+
+                if result.isTerminated {
+                    // A grammar stop that the loop does not stop on.
+                    endNaturally()
+                    break
+                }
+
+                var mustForce = false
+                try feed(step.map(Int32.init)) {
+                    if events.firstByteClosedScalar, let soft = budget.soft, !promote(soft) {
+                        consumerStopped = true
+                        return
+                    }
+                    budget.soft = nil
+                    let cleanliness = budget.tracker.cleanliness
+                    if cleanliness != .none,
+                        let proposal = try budget.proposer.propose(
+                            at: budget.tracker, constraint: constraint,
+                            tokenizer: grammarTokenizer,
+                            remainingTokens: maxTokens - budget.count)
+                    {
+                        guard budget.count + proposal.tokens.count <= maxTokens else {
+                            mustForce = true
+                            return
+                        }
+                        let checkpoint = BudgetGuard.Checkpoint(
+                            tracker: budget.tracker, count: budget.count, bytes: proposal.bytes,
+                            tokens: proposal.tokens, coveredSteps: budget.held.count)
+                        if cleanliness == .soft {
+                            budget.soft = checkpoint
+                        } else if !promote(checkpoint) {
+                            consumerStopped = true
+                            return
+                        }
+                    }
+                    mask = try constraint.computeMask()
+                    allowed = AllowedTokens(
+                        mask: mask, vocabSize: vocabSize, logitDim: logitDim,
+                        textStops: textStops, declaredStops: declaredStops)
+                }
+                if consumerStopped { break }
+                if mustForce {
+                    try force(.budget, extra: [])
+                    break
+                }
+            }
+        }
+
+        // The closing zones' loop; with the guard, the loop above ran instead.
+        while budgetGuard == nil, tokenCount < maxTokens {
             // Cooperative cancellation: exit promptly when the enclosing Task
             // is cancelled (e.g. test timeout or user-initiated cancellation).
             try Task.checkCancellation()
@@ -495,7 +825,7 @@ public enum GuidedGenerationLoop {
             let commitResult = try constraint.commitToken(Int32(token))
 
             // Yield the sampled token
-            if !emitTokens([tokenId], fastForward: false) {
+            if !emitTokens([tokenId], as: .sampled) {
                 consumerStopped = true
                 break
             }
@@ -527,7 +857,7 @@ public enum GuidedGenerationLoop {
             // back by xgrammar), so use the array directly.
             let ffTokens: [Int32] = commitResult.tokens
             let emittedFF = ffTokens.prefix(max(maxTokens - tokenCount, 0))
-            if !emitTokens(emittedFF.map(Int.init), fastForward: true) {
+            if !emitTokens(emittedFF.map(Int.init), as: .fastForward) {
                 consumerStopped = true
                 break
             }
@@ -570,7 +900,72 @@ public enum GuidedGenerationLoop {
         return Outcome(
             tokenCount: tokenCount, grammarStopped: grammarStopped,
             consumerStopped: consumerStopped,
-            unemittedFastForwardCount: unemittedFastForwardCount)
+            unemittedFastForwardCount: unemittedFastForwardCount, closure: closure)
+    }
+
+    /// The ids the guarded loop may sample: a selection row and its host copy.
+    struct AllowedTokens {
+        let array: MLXArray
+        let host: [Bool]
+        let any: Bool
+
+        /// The mask's ids below `vocabSize`. A stop the grammar treats as text
+        /// is allowed only where a declared stop is, that is where the output can end.
+        init(
+            mask: MaskResult, vocabSize: Int, logitDim: Int, textStops: [Int],
+            declaredStops: [Int]
+        ) {
+            let readCount = min(vocabSize, logitDim)
+            var host = [Bool](repeating: false, count: logitDim)
+            for id in 0 ..< readCount {
+                host[id] =
+                    !mask.needsApply
+                    || (UInt32(bitPattern: mask.mask[id / 32]) >> UInt32(id % 32)) & 1 == 1
+            }
+            let canEnd = declaredStops.contains {
+                GuidedGenerationLoop.maskAllows(mask, tokenId: $0, vocabSize: vocabSize)
+            }
+            if !canEnd {
+                for id in textStops where id < logitDim { host[id] = false }
+            }
+            self.host = host
+            self.any = host.contains(true)
+            self.array = MLXArray(host)
+        }
+
+        func contains(_ id: Int) -> Bool { id >= 0 && id < host.count && host[id] }
+    }
+
+    /// Samples from `allowed` only: other ids are set to -inf by selection, so a
+    /// NaN or infinite logit outside the mask cannot win.
+    static func sampleAllowed(
+        logits rawLogits: MLXArray, allowed: MLXArray, bias: MLXArray?,
+        logitProcessor: (any LogitProcessor)?, logitSampler: (any LogitSampler)?
+    ) -> Int {
+        var logits = rawLogits[0..., -1, 0...]
+        logits = logitProcessor?.process(logits: logits) ?? logits
+        if let bias {
+            logits = adding(bias, to: logits)
+        }
+        logits = which(allowed, logits, -Float.infinity)
+        let sampled = logitSampler?.sample(logits: logits) ?? argMax(logits, axis: -1)
+        return Int(sampled.item(UInt32.self))
+    }
+
+    /// `logits + bias`, with `bias` padded with zeros or cut to the logit width.
+    static func adding(_ bias: MLXArray, to logits: MLXArray) -> MLXArray {
+        let logitDim = logits.shape[logits.ndim - 1]
+        let biasDim = bias.shape[0]
+        if biasDim < logitDim {
+            // Model logit dimension can exceed tokenizer vocab (padding/special tokens).
+            // Pad with zeros so the bias has no effect on extra positions.
+            return logits + concatenated([bias, MLXArray.zeros([logitDim - biasDim])])
+        } else if biasDim > logitDim {
+            // Tokenizer vocab can exceed model logit dimension (added special tokens
+            // beyond the embedding size). Truncate to match.
+            return logits + bias[0 ..< logitDim]
+        }
+        return logits + bias
     }
 
     // MARK: - Internal (visible for testing)
@@ -656,20 +1051,7 @@ public enum GuidedGenerationLoop {
         }
 
         if let bias = closingBias {
-            let logitDim = logits.shape[logits.ndim - 1]
-            let biasDim = bias.shape[0]
-            if biasDim < logitDim {
-                // Model logit dimension can exceed tokenizer vocab (padding/special tokens).
-                // Pad with zeros so the bias has no effect on extra positions.
-                let padding = MLXArray.zeros([logitDim - biasDim])
-                logits = logits + concatenated([bias, padding])
-            } else if biasDim > logitDim {
-                // Tokenizer vocab can exceed model logit dimension (added special tokens
-                // beyond the embedding size). Truncate to match.
-                logits = logits + bias[0 ..< logitDim]
-            } else {
-                logits = logits + bias
-            }
+            logits = adding(bias, to: logits)
         }
 
         let sampled = logitSampler?.sample(logits: logits) ?? argMax(logits, axis: -1)

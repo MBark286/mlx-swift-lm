@@ -3,6 +3,7 @@
 // Pins the deliberate public API of MLXGuidedGeneration. Uses a NON-@testable
 // import so it fails to compile if any of these declarations is not `public`.
 
+import MLX
 import MLXGuidedGeneration
 import Testing
 
@@ -72,5 +73,40 @@ struct PublicAPISurfaceTests {
         // first token for an integer. commitToken returns a public CommitResult.
         let result: CommitResult = try constraint.commitToken(48)
         #expect(result.isTerminated == true || result.isTerminated == false)
+    }
+
+    @Test
+    func budgetGuardTypesArePublic() {
+        let _: KeyPath<GuidedGenerationResult, Int> = \.tokenCount
+        let _: KeyPath<GuidedGenerationResult, Bool> = \.isComplete
+        let _: KeyPath<GuidedGenerationResult, Bool> = \.stoppedByConsumer
+        let _: KeyPath<GuidedGenerationResult, GuidedGenerationResult.GuardStatus> =
+            \.guardStatus
+        let _: KeyPath<GuidedGenerationResult, Int?> = \.minimumTokens
+        let _: KeyPath<GuidedGenerationResult, GuidedBudgetClosure?> = \.closure
+
+        let _: KeyPath<GuidedBudgetClosure, GuidedBudgetClosure.Cut> = \.cut
+        let _: KeyPath<GuidedBudgetClosure, GuidedBudgetClosure.Reason> = \.reason
+        let _: KeyPath<GuidedBudgetClosure, String> = \.path
+        let _: KeyPath<GuidedBudgetClosure, [String]> = \.synthesizedPaths
+        let _: KeyPath<GuidedBudgetClosure, Int> = \.forcedTokenCount
+        let _: KeyPath<GuidedBudgetClosure, Int> = \.discardedTokenCount
+
+        _ = GuidedGenerationResult.GuardStatus.active
+        _ = GuidedGenerationResult.GuardStatus.notRequested
+        _ = GuidedGenerationResult.GuardStatus.noCompletion
+        _ = GuidedGenerationResult.GuardStatus.budgetBelowMinimum
+        _ = GuidedGenerationResult.GuardStatus.stopTokenUnregistered
+        _ = GuidedBudgetClosure.Cut.string
+        _ = GuidedBudgetClosure.Cut.value
+        _ = GuidedBudgetClosure.Cut.structure
+        _ = GuidedBudgetClosure.Cut.none
+        _ = GuidedBudgetClosure.Reason.budget
+        _ = GuidedBudgetClosure.Reason.invalidSample
+
+        let zones = GuidedLegacyZones(
+            completionReserve: 1, hardReserve: 0, closingBias: MLXArray([Float(0)]))
+        #expect(zones.completionReserve == 1)
+        #expect(GuidedGenerationResult.GuardStatus(rawValue: "active") == .active)
     }
 }
