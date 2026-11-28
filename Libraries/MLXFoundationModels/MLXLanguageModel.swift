@@ -298,7 +298,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// and reasoning (chain-of-thought) routing.
     ///
     /// Capabilities are declared explicitly by the caller at
-    /// ``init(configuration:capabilities:configurationResolver:prefillStepSize:budgetGuard:weightsLocation:progress:load:)``
+    /// ``init(configuration:capabilities:configurationResolver:prefillStepSize:budgetGuard:unboundedArrayItemLimit:weightsLocation:progress:load:)``
     /// and stored verbatim. The caller includes
     /// `.guidedGeneration`/`.toolCalling`/`.reasoning` as appropriate; the
     /// adapter does not consult `ReasoningHeuristics` (which remains a
@@ -323,6 +323,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// `GuidedGenerationLoop.generate`, which always ends a schema response as
     /// complete JSON within the token limit. When false, the closing zones run.
     public let budgetGuard: Bool
+
+    /// The `maxItems` added to every array of a response schema that has none,
+    /// or `nil` to leave arrays as they are. It bounds the grammar, not the prompt.
+    public let unboundedArrayItemLimit: Int?
 
     /// Configuration the framework uses to create and cache executors.
     public var executorConfiguration: Executor.Configuration {
@@ -370,6 +374,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         self.configurationResolver = configurationResolver
         self.prefillStepSize = prefillStepSize
         self.budgetGuard = true
+        self.unboundedArrayItemLimit = nil
         self.weightsLocation = weightsLocation
         self.load = { configuration, progress in
             try await load(configuration, progress.download ?? { _ in })
@@ -386,6 +391,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     ///
     /// `budgetGuard` turns on the budget guard for schema responses; see
     /// ``budgetGuard``. The deprecated initializer always turns it on.
+    /// `unboundedArrayItemLimit` must be at least 1; see ``unboundedArrayItemLimit``.
     public init(
         configuration: ModelConfiguration,
         capabilities: [LanguageModelCapabilities.Capability] = [.guidedGeneration],
@@ -393,6 +399,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             DefaultConfigurationResolver(),
         prefillStepSize: Int? = nil,
         budgetGuard: Bool = true,
+        unboundedArrayItemLimit: Int? = nil,
         weightsLocation: @Sendable @escaping (String) -> URL,
         progress: LoadProgressHandlers = .init(),
         load: @escaping ProgressContainerLoader
@@ -401,7 +408,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         self.capabilities = LanguageModelCapabilities(capabilities)
         self.configurationResolver = configurationResolver
         self.prefillStepSize = prefillStepSize
+        precondition(
+            (unboundedArrayItemLimit ?? 1) >= 1, "unboundedArrayItemLimit must be at least 1")
         self.budgetGuard = budgetGuard
+        self.unboundedArrayItemLimit = unboundedArrayItemLimit
         self.weightsLocation = weightsLocation
         self.load = load
         self.progress = progress
@@ -819,6 +829,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let configurationResolver = model.configurationResolver
             let prefillStepSize = model.prefillStepSize
             let budgetGuard = model.budgetGuard
+            let unboundedArrayItemLimit = model.unboundedArrayItemLimit
             let labeledAttachments = TranscriptConverter.labeledAttachments(in: request.transcript)
 
             do {
@@ -1090,6 +1101,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     samplingConfiguration: requestedSamplingConfiguration,
                                     prefillStepSize: prefillStepSize,
                                     budgetGuard: budgetGuard,
+                                    unboundedArrayItemLimit: unboundedArrayItemLimit,
                                     entryID: entryID,
                                     context: context,
                                     channel: channel)
@@ -1294,6 +1306,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             samplingConfiguration: requestedSamplingConfiguration,
                             prefillStepSize: prefillStepSize,
                             budgetGuard: budgetGuard,
+                            unboundedArrayItemLimit: unboundedArrayItemLimit,
                             entryID: entryID,
                             context: context,
                             channel: channel)
@@ -1542,6 +1555,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             samplingConfiguration: MLXSamplingConfiguration?,
             prefillStepSize: Int?,
             budgetGuard: Bool,
+            unboundedArrayItemLimit: Int?,
             entryID: String,
             context: ModelContext,
             channel: LanguageModelExecutorGenerationChannel
@@ -1553,7 +1567,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let constraint = try await MLXLanguageModel.makeConstraint(
                 modelID: modelID,
                 kind: .json,
-                source: schemaJSON,
+                source: SchemaBounds.constraintSource(
+                    for: schemaJSON, unboundedArrayItemLimit: unboundedArrayItemLimit),
                 tokenizer: grammarTokenizer,
                 hostTokenizer: context.tokenizer,
                 fastForward: true)
