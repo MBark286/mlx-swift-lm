@@ -92,6 +92,45 @@ extension ModelLoadingSuite.BudgetGuardIntegrationTests {
         #expect(try JSONSerialization.jsonObject(with: Data(text.utf8)) is [String: Any])
     }
 
+    /// FoundationModels keeps only the last metadata update of a response, so
+    /// with the guard not armed and the output cut, that update has every key.
+    @Test("Unarmed guard keeps its keys when the output stops at the limit")
+    func unarmedGuardKeepsItsKeys() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let model = MLXLanguageModel(
+            configuration: ModelConfiguration(id: TestFixtures.defaultModelID),
+            capabilities: [.guidedGeneration, .toolCalling],
+            budgetGuard: true,
+            weightsLocation: testWeightsLocation(modelID:),
+            load: testLoad())
+        let executor = try makeMLXExecutor(for: model)
+        let request = makeExecutorRequest(
+            transcript: Transcript(entries: [
+                .prompt(
+                    Transcript.Prompt(
+                        segments: [.text(Transcript.TextSegment(content: Self.essayPrompt))],
+                        responseFormat: nil))
+            ]),
+            schema: Essay.generationSchema,
+            generationOptions: GenerationOptions(maximumResponseTokens: 8)
+        )
+
+        let stream = try await executeResponse(executor, request: request, model: model)
+        var updates: [[String: any ConvertibleToGeneratedContent & Sendable]] = []
+        for try await event in stream {
+            if case .updateMetadata(let metadata, _) = event { updates.append(metadata) }
+        }
+        print("[unarmedGuardKeepsItsKeys] Updates: \(updates)")
+
+        let last = try #require(updates.last, "The response should have metadata")
+        #expect(updates.count <= 2, "The request keys first, then one update with the rest")
+        #expect(last["budgetGuard"] as? Bool == false)
+        #expect(last["budgetGuardUnavailable"] as? String == "budgetBelowMinimum")
+        #expect(last["incompleteOutput"] as? Bool == true)
+        #expect(last["modelID"] as? String == TestFixtures.defaultModelID)
+        #expect(last["requestID"] as? String == request.id.uuidString)
+    }
+
     // MARK: - GPU Memory Cleanup
 
     @Test("Cleanup: release GPU resources after budget guard tests")

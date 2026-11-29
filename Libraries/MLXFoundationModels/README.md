@@ -107,6 +107,7 @@ The response metadata says what happened:
 | `budgetClosureReason` | String | With `budgetClosure`: `budget`, or `invalidSample` when the sampler picked a token the grammar does not allow. |
 | `incompleteOutput` | Bool | Only when the guard did not run and the output stopped at the limit. Never with `budgetClosure`. |
 
+These keys arrive together, in the last metadata update of the response.
 A value the guard writes is the shortest it finds, so a boolean it writes is `false`: check `budgetClosureSynthesized` before you trust one.
 Tool calls do not use the guard.
 

@@ -76,6 +76,31 @@ struct BudgetGuardMetadataTests {
         #expect(metadata.keys.allSatisfy { !$0.hasPrefix("budgetClosure") })
     }
 
+    /// A client keeps only the last update of a response: with the guard not
+    /// armed and the output cut, it still has every key.
+    @Test func closingUpdateKeepsEveryKey() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let session = LanguageModelSession(model: UnarmedReplayModel())
+        _ = try await session.respond(to: "Write an essay.")
+
+        let response = try #require(
+            session.transcript.compactMap { entry -> Transcript.Response? in
+                if case .response(let response) = entry { return response }
+                return nil
+            }.last)
+        let metadata = response.metadata
+        #expect(
+            Set(metadata.keys)
+                == [
+                    "modelID", "requestID", "budgetGuard", "budgetGuardUnavailable",
+                    "incompleteOutput",
+                ])
+        #expect(try metadata["budgetGuard"]?.value(Bool.self) == false)
+        #expect(try metadata["budgetGuardUnavailable"]?.value(String.self) == "budgetBelowMinimum")
+        #expect(try metadata["incompleteOutput"]?.value(Bool.self) == true)
+        #expect(try metadata["modelID"]?.value(String.self) == "org/repo")
+    }
+
     /// Pointers with `"` and `\` stay valid JSON and read back the same.
     @Test func synthesizedPathsAreValidJSON() throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
@@ -111,6 +136,42 @@ struct BudgetGuardMetadataTests {
             configuration: ModelConfiguration(id: "org/repo"),
             weightsLocation: { _ in URL(fileURLWithPath: "/tmp") }, load: load)
         #expect(model.budgetGuard)
+    }
+}
+
+/// Sends, through the adapter's emit helpers, what the adapter sends for a
+/// schema response whose guard did not arm and whose output stopped at the limit.
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+private struct UnarmedReplayModel: FoundationModels.LanguageModel {
+    typealias Executor = UnarmedReplayExecutor
+    var capabilities: LanguageModelCapabilities { LanguageModelCapabilities([.guidedGeneration]) }
+    var executorConfiguration: UnarmedReplayExecutor.Configuration { .init() }
+}
+
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+private struct UnarmedReplayExecutor: LanguageModelExecutor {
+    typealias Model = UnarmedReplayModel
+    struct Configuration: Hashable, Sendable {}
+
+    init(configuration: Configuration) throws {}
+
+    nonisolated(nonsending) func respond(
+        to request: LanguageModelExecutorGenerationRequest, model: UnarmedReplayModel,
+        streamingInto channel: LanguageModelExecutorGenerationChannel
+    ) async throws {
+        typealias Adapter = MLXLanguageModel.Executor
+        let entryID = UUID().uuidString
+        let requestMetadata: [String: any ConvertibleToGeneratedContent & Sendable] = [
+            "modelID": "org/repo", "requestID": request.id.uuidString,
+        ]
+        await Adapter.emitMetadata(requestMetadata, entryID: entryID, into: channel)
+        await Adapter.emit(
+            text: #"{"title":"Trav"#, entryID: entryID, destination: .response, into: channel)
+        let result = BudgetGuardMetadataTests.result(
+            status: .budgetBelowMinimum, isComplete: false)
+        await Adapter.emitClosingMetadata(
+            Adapter.schemaClosingMetadata(budgetResult: result, incomplete: true),
+            requestMetadata: requestMetadata, entryID: entryID, into: channel)
     }
 }
 

@@ -542,6 +542,18 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             await channel.send(.response(entryID: entryID, action: .updateMetadata(values)))
         }
 
+        /// Sends the update that ends a response. FoundationModels replaces a
+        /// response's metadata on each update, so this one repeats the request keys.
+        static func emitClosingMetadata(
+            _ values: [String: any ConvertibleToGeneratedContent & Sendable],
+            requestMetadata: [String: any ConvertibleToGeneratedContent & Sendable],
+            entryID: String?, into channel: LanguageModelExecutorGenerationChannel
+        ) async {
+            await emitMetadata(
+                requestMetadata.merging(values) { _, new in new }, entryID: entryID,
+                into: channel)
+        }
+
         static func emitUsage(
             input: LanguageModelExecutorGenerationChannel.Usage.Input,
             output: LanguageModelExecutorGenerationChannel.Usage.Output,
@@ -803,11 +815,13 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let unboundedArrayItemLimit = model.unboundedArrayItemLimit
             let labeledAttachments = TranscriptConverter.labeledAttachments(in: request.transcript)
 
+            let requestMetadata: [String: any ConvertibleToGeneratedContent & Sendable] = [
+                "modelID": modelID, "requestID": request.id.uuidString,
+            ]
+
             do {
                 // Send metadata first
-                await Self.emitMetadata(
-                    ["modelID": modelID, "requestID": request.id.uuidString],
-                    entryID: entryID, into: channel)
+                await Self.emitMetadata(requestMetadata, entryID: entryID, into: channel)
 
                 // Generate tokens inside actor isolation. `promptMessages` carries
                 // non-Sendable `Chat.Message` instances (UserInput.Image and
@@ -1047,8 +1061,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 channel: channel)
 
                             if result.endedInsideReasoning {
-                                await Self.emitMetadata(
-                                    ["incompleteOutput": true], entryID: entryID, into: channel)
+                                await Self.emitClosingMetadata(
+                                    ["incompleteOutput": true], requestMetadata: requestMetadata,
+                                    entryID: entryID, into: channel)
                             } else if !result.toolCalls.isEmpty {
                                 for call in result.toolCalls {
                                     let argumentsData = try JSONEncoder().encode(
@@ -1071,6 +1086,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     prefillStepSize: prefillStepSize,
                                     budgetGuard: budgetGuard,
                                     unboundedArrayItemLimit: unboundedArrayItemLimit,
+                                    requestMetadata: requestMetadata,
                                     entryID: entryID,
                                     context: context,
                                     channel: channel)
@@ -1178,8 +1194,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 // `</think>`). Don't prefill a truncated thought
                                 // into the grammar — signal and finish. Phase 1
                                 // already synchronized the GPU on its way out.
-                                await Self.emitMetadata(
-                                    ["incompleteOutput": true], entryID: entryID, into: channel)
+                                await Self.emitClosingMetadata(
+                                    ["incompleteOutput": true], requestMetadata: requestMetadata,
+                                    entryID: entryID, into: channel)
                                 return
                             }
                         }
@@ -1255,8 +1272,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         }
 
                         if incomplete {
-                            await Self.emitMetadata(
-                                ["incompleteOutput": true], entryID: entryID, into: channel)
+                            await Self.emitClosingMetadata(
+                                ["incompleteOutput": true], requestMetadata: requestMetadata,
+                                entryID: entryID, into: channel)
                         }
                     } else if let schemaJSON {
                         try await runSchemaGeneration(
@@ -1267,6 +1285,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             prefillStepSize: prefillStepSize,
                             budgetGuard: budgetGuard,
                             unboundedArrayItemLimit: unboundedArrayItemLimit,
+                            requestMetadata: requestMetadata,
                             entryID: entryID,
                             context: context,
                             channel: channel)
@@ -1278,6 +1297,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             requestedTemperature: request.generationOptions.temperature,
                             samplingConfiguration: requestedSamplingConfiguration,
                             prefillStepSize: prefillStepSize,
+                            requestMetadata: requestMetadata,
                             responseEntryID: entryID,
                             reasoningEntryID: reasoningEntryID,
                             context: context,
@@ -1514,6 +1534,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             prefillStepSize: Int?,
             budgetGuard: Bool,
             unboundedArrayItemLimit: Int?,
+            requestMetadata: [String: any ConvertibleToGeneratedContent & Sendable],
             entryID: String,
             context: ModelContext,
             channel: LanguageModelExecutorGenerationChannel
@@ -1623,14 +1644,24 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     entryID: entryID,
                     into: channel)
             }
-            if let budgetResult {
-                await Self.emitMetadata(
-                    Self.budgetMetadata(for: budgetResult), entryID: entryID, into: channel)
+            let closing = Self.schemaClosingMetadata(
+                budgetResult: budgetResult, incomplete: incomplete)
+            if !closing.isEmpty {
+                await Self.emitClosingMetadata(
+                    closing, requestMetadata: requestMetadata, entryID: entryID, into: channel)
             }
+        }
+
+        /// The keys that end a schema response, sent together: the budget keys
+        /// when the guard was asked for, and `incompleteOutput`.
+        static func schemaClosingMetadata(budgetResult: GuidedGenerationResult?, incomplete: Bool)
+            -> [String: any ConvertibleToGeneratedContent & Sendable]
+        {
+            var metadata = budgetResult.map(budgetMetadata(for:)) ?? [:]
             if incomplete {
-                await Self.emitMetadata(
-                    ["incompleteOutput": true], entryID: entryID, into: channel)
+                metadata["incompleteOutput"] = true
             }
+            return metadata
         }
 
         /// The response metadata that describes the budget guard: whether it
@@ -1729,6 +1760,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
             prefillStepSize: Int?,
+            requestMetadata: [String: any ConvertibleToGeneratedContent & Sendable],
             responseEntryID: String,
             reasoningEntryID: String,
             context: ModelContext,
@@ -1743,6 +1775,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     requestedTemperature: requestedTemperature,
                     samplingConfiguration: samplingConfiguration,
                     prefillStepSize: prefillStepSize,
+                    requestMetadata: requestMetadata,
                     responseEntryID: responseEntryID,
                     reasoningEntryID: reasoningEntryID,
                     context: context,
@@ -1775,6 +1808,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
             prefillStepSize: Int?,
+            requestMetadata: [String: any ConvertibleToGeneratedContent & Sendable],
             responseEntryID: String,
             reasoningEntryID: String,
             context: ModelContext,
@@ -1901,8 +1935,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             // empty or partial answer for the model's chosen response — mirrors
             // the guided path's `incompleteOutput` convention.
             if endedInsideReasoning {
-                await Self.emitMetadata(
-                    ["incompleteOutput": true], entryID: responseEntryID, into: channel)
+                await Self.emitClosingMetadata(
+                    ["incompleteOutput": true], requestMetadata: requestMetadata,
+                    entryID: responseEntryID, into: channel)
             }
 
             if let info = completionInfo {
