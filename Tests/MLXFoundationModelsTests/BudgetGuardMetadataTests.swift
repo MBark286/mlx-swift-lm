@@ -101,6 +101,22 @@ struct BudgetGuardMetadataTests {
         #expect(try metadata["modelID"]?.value(String.self) == "org/repo")
     }
 
+    /// FoundationModels replaces a response's metadata on each update; it
+    /// does not merge them. This is why the closing update repeats the request keys.
+    @Test func frameworkKeepsOnlyTheLastUpdate() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let session = LanguageModelSession(model: TwoUpdatesModel())
+        _ = try await session.respond(to: "Write a title.")
+
+        let response = try #require(
+            session.transcript.compactMap { entry -> Transcript.Response? in
+                if case .response(let response) = entry { return response }
+                return nil
+            }.last)
+        #expect(Set(response.metadata.keys) == ["second"])
+        #expect(try response.metadata["second"]?.value(Bool.self) == true)
+    }
+
     /// Pointers with `"` and `\` stay valid JSON and read back the same.
     @Test func synthesizedPathsAreValidJSON() throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
@@ -172,6 +188,34 @@ private struct UnarmedReplayExecutor: LanguageModelExecutor {
         await Adapter.emitClosingMetadata(
             Adapter.schemaClosingMetadata(budgetResult: result, incomplete: true),
             requestMetadata: requestMetadata, entryID: entryID, into: channel)
+    }
+}
+
+/// Sends text and then two metadata updates with different keys, straight to
+/// the channel, without the adapter.
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+private struct TwoUpdatesModel: FoundationModels.LanguageModel {
+    typealias Executor = TwoUpdatesExecutor
+    var capabilities: LanguageModelCapabilities { LanguageModelCapabilities([.guidedGeneration]) }
+    var executorConfiguration: TwoUpdatesExecutor.Configuration { .init() }
+}
+
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+private struct TwoUpdatesExecutor: LanguageModelExecutor {
+    typealias Model = TwoUpdatesModel
+    struct Configuration: Hashable, Sendable {}
+
+    init(configuration: Configuration) throws {}
+
+    nonisolated(nonsending) func respond(
+        to request: LanguageModelExecutorGenerationRequest, model: TwoUpdatesModel,
+        streamingInto channel: LanguageModelExecutorGenerationChannel
+    ) async throws {
+        let entryID = UUID().uuidString
+        await channel.send(
+            .response(entryID: entryID, action: .appendText("A title", tokenCount: 1)))
+        await channel.send(.response(entryID: entryID, action: .updateMetadata(["first": true])))
+        await channel.send(.response(entryID: entryID, action: .updateMetadata(["second": true])))
     }
 }
 
